@@ -22,12 +22,14 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 TOKEN = os.environ.get("BOT_TOKEN", "")
-DATA_FILE = "menu_data.json"
+DATA_DIR = os.environ.get("DATA_DIR", ".")
+DATA_FILE = os.path.join(DATA_DIR, "menu_data.json")
 
 
 # ─── Хранилище ────────────────────────────────────────────────────────────────
 
 def load() -> dict:
+    print(f"📁 Данные: {DATA_FILE}")
     if os.path.exists(DATA_FILE):
         with open(DATA_FILE, encoding="utf-8") as f:
             return json.load(f)
@@ -41,6 +43,7 @@ def load() -> dict:
 
 
 def save(d: dict) -> None:
+    os.makedirs(DATA_DIR, exist_ok=True)
     with open(DATA_FILE, "w", encoding="utf-8") as f:
         json.dump(d, f, ensure_ascii=False, indent=2)
 
