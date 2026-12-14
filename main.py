@@ -106,6 +106,30 @@ def load() -> dict:
     for k, v in base["money"].items():
         data["money"].setdefault(k, v)
     data.setdefault("config", {}).setdefault("webapp_url", "")
+
+    # миграция ролей: старый формат {"uid": 123} -> {"users": [123]}
+    for role in data.get("roles", []):
+        if "users" not in role or not isinstance(role.get("users"), list):
+            users = []
+            legacy = role.pop("uid", None)
+            if legacy not in (None, "", 0):
+                try:
+                    users.append(int(legacy))
+                except (TypeError, ValueError):
+                    pass
+            role["users"] = users
+        else:
+            cleaned = []
+            for u in role["users"]:
+                try:
+                    ui = int(u)
+                except (TypeError, ValueError):
+                    continue
+                if ui not in cleaned:
+                    cleaned.append(ui)
+            role["users"] = cleaned
+        role.pop("uid", None)
+
     return data
 
 
@@ -278,13 +302,15 @@ def shop_kb(d: dict) -> InlineKeyboardMarkup:
 def role_kb(d: dict) -> InlineKeyboardMarkup:
     rows = []
     for r in d["roles"]:
-        if r.get("uid"):
+        users = role_users(r)
+        n = len(users)
+        mark = f" ({n})" if n else ""
+        rows.append([InlineKeyboardButton(
+            f"✋ Записаться: {r['name']}{mark}", callback_data=f"role_take:{r['id']}")])
+        if users:
             rows.append([InlineKeyboardButton(
-                f"🔓 Освободить: {r['name']}", callback_data=f"role:{r['id']}")])
-        else:
-            rows.append([InlineKeyboardButton(
-                f"✋ Взять: {r['name']}", callback_data=f"role:{r['id']}")])
-    return InlineKeyboardMarkup(rows)
+                f"🚪 Выйти: {r['name']}", callback_data=f"role_leave:{r['id']}")])
+    return InlineKeyboardMarkup(rows) if rows else InlineKeyboardMarkup([])
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -400,11 +426,14 @@ def build_state(d: dict, uid: int) -> dict:
 
     roles = []
     for r in d["roles"]:
+        users = [int(u) for u in r.get("users", [])]
         roles.append({
             "id": r["id"],
             "name": r["name"],
-            "who": label(d, r["uid"]) if r.get("uid") else "",
-            "mine": r.get("uid") == uid,
+            "count": len(users),
+            "users": [{"id": u, "name": label(d, u)} for u in users],
+            "who": ", ".join(label(d, u) for u in users),
+            "mine": uid in users,
         })
 
     m = d["money"]
@@ -459,6 +488,8 @@ def apply_action(d: dict, uid: int, action: str, p: dict):
         dish = next((x for x in d["dishes"] if x["id"] == p.get("dish_id")), None)
         if not dish:
             return False, "Блюдо не найдено"
+        if dish["approved"]:
+            return False, f"«{dish['name']}» уже в меню"
         up = [int(u) for u in dish["up"]]
         down = [int(u) for u in dish["down"]]
         if p.get("dir") == "up":
@@ -579,13 +610,30 @@ def apply_action(d: dict, uid: int, action: str, p: dict):
         role = next((r for r in d["roles"] if r["id"] == p.get("id")), None)
         if not role:
             return False, "Роль не найдена"
-        cur = role.get("uid")
-        if cur is None:
-            role["uid"] = uid
-        elif int(cur) == uid:
-            role["uid"] = None
+        users = [int(u) for u in role.get("users", [])]
+        if uid in users:
+            users.remove(uid)
         else:
-            return False, f"Уже занято: {label(d, cur)}"
+            users.append(uid)
+        role["users"] = users
+        role.pop("uid", None)
+        return True, None
+
+    if action == "role_kick":
+        if not is_admin(uid):
+            return False, "Убирать людей из роли может только админ"
+        role = next((r for r in d["roles"] if r["id"] == p.get("id")), None)
+        if not role:
+            return False, "Роль не найдена"
+        try:
+            target = int(p.get("user_id"))
+        except (TypeError, ValueError):
+            return False, "Не понял, кого убрать"
+        users = [int(u) for u in role.get("users", [])]
+        if target not in users:
+            return False, "Этого человека нет в роли"
+        users.remove(target)
+        role["users"] = users
         return True, None
 
     if action == "shop_edit":
@@ -812,7 +860,8 @@ HELP = """🎄 ЧТО УМЕЕТ БОТ
 
 🧹 РОЛИ
 /roles Уборка у Казаха | Закупка еды | Готовка | Мангал
-/roles — список с кнопкой «Взять»
+/roles — список с кнопками «Записаться» / «Выйти»
+(в одну роль могут записаться несколько человек)
 
 🗑 /reset да — сбросить ВСЁ"""
 
@@ -901,6 +950,10 @@ def dish_text(dish: dict) -> str:
             f"предложил: {dish.get('author', '')}")
 
 
+def approved_line(dish: dict) -> str:
+    return f"✅ {dish['name']} — 👍 {len(dish['up'])}"
+
+
 async def cmd_suggest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     d = load()
     remember(d, update.effective_user)
@@ -940,8 +993,25 @@ async def cmd_list(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Пока нет предложений.\n\nДобавь первым: /suggest Оливье")
         return
 
-    await update.message.reply_text(f"📋 Предложения ({len(d['dishes'])}):")
-    for dish in d["dishes"]:
+    approved = [x for x in d["dishes"] if x["approved"]]
+    pending = [x for x in d["dishes"] if not x["approved"]]
+
+    if approved:
+        lines = [f"✅ УТВЕРЖДЕНО ({len(approved)}):", ""]
+        for dish in approved:
+            lines.append(f"✅ {dish['name']} — 👍 {len(dish['up'])}")
+        await update.message.reply_text("\n".join(lines))
+
+    if not pending:
+        if approved:
+            await update.message.reply_text(
+                "Больше предложений нет — всё разобрано 🎉\n\nМеню: /menu")
+        else:
+            await update.message.reply_text("Пока нет предложений.")
+        return
+
+    await update.message.reply_text(f"🔲 ПРЕДЛОЖЕНИЯ ({len(pending)}):")
+    for dish in pending:
         kb = None if d["finalized"] else vote_kb(dish)
         await update.message.reply_text(dish_text(dish), reply_markup=kb)
 
@@ -1578,15 +1648,22 @@ async def cmd_shopclear(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
 
 # ── роли ──────────────────────────────────────────────────────────────────────
 
+def role_users(r: dict) -> list:
+    return [int(u) for u in r.get("users", [])]
+
+
 def roles_text(d: dict) -> str:
     lines = ["🧹 ОБЯЗАННОСТИ", ""]
     for r in d["roles"]:
-        if r.get("uid"):
-            lines.append(f"🔒 {r['name']} — {label(d, r['uid'])}")
+        users = role_users(r)
+        if users:
+            people = ", ".join(label(d, u) for u in users)
+            lines.append(f"🔒 {r['name']} — {len(users)}: {people}")
         else:
             lines.append(f"🔓 {r['name']} — свободно")
-    if d["roles"] and all(r.get("uid") for r in d["roles"]):
+    if d["roles"] and all(role_users(r) for r in d["roles"]):
         lines += ["", "Все роли разобраны 🎉"]
+    lines += ["", "В одну роль могут записаться несколько человек."]
     return "\n".join(lines)
 
 
@@ -1604,7 +1681,7 @@ async def cmd_roles(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         for name in parts:
             if any(r["name"].lower() == name.lower() for r in d["roles"]):
                 continue
-            d["roles"].append({"id": next_id(d), "name": name, "uid": None})
+            d["roles"].append({"id": next_id(d), "name": name, "users": []})
             added.append(name)
         save(d)
         if added:
@@ -1661,9 +1738,14 @@ async def cb_approve(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     await q.answer("Готово")
     dish = next((x for x in d["dishes"] if x["id"] == int(dish_id)), None)
     if dish:
-        text = (f"✅ {dish['name']} — добавлено в меню!" if action == "appr"
-                else f"❌ {dish['name']} — отклонено.")
-        await q.edit_message_text(text)
+        if action == "appr":
+            text = f"✅ {dish['name']} — в меню!  👍 {len(dish['up'])}"
+        else:
+            text = f"❌ {dish['name']} — отклонено."
+        try:
+            await q.edit_message_text(text)
+        except Exception:
+            pass
 
 
 async def cb_pref(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
@@ -1701,22 +1783,58 @@ async def cb_shop(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     await q.edit_message_text(shop_text(d), reply_markup=shop_kb(d))
 
 
-async def cb_role(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
+async def cb_role_take(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     role_id = int(q.data.split(":")[1])
 
     d = load()
     remember(d, q.from_user)
-    before = next((r for r in d["roles"] if r["id"] == role_id), None)
-    took = bool(before) and before.get("uid") in (None, q.from_user.id)
+    role = next((r for r in d["roles"] if r["id"] == role_id), None)
+    if not role:
+        save(d)
+        await q.answer("Роль не найдена", show_alert=True)
+        return
 
-    ok, err = apply_action(d, q.from_user.id, "role", {"id": role_id})
+    uid = q.from_user.id
+    users = role_users(role)
+    if uid in users:
+        await q.answer("Ты уже в этой роли")
+        return
+
+    ok, err = apply_action(d, uid, "role", {"id": role_id})
     save(d)
     if not ok:
         await q.answer(err, show_alert=True)
         return
 
-    await q.answer("Взято 👍" if took else "Освобождено")
+    await q.answer(f"Записал на «{role['name']}» 👍")
+    await q.edit_message_text(roles_text(d), reply_markup=role_kb(d))
+
+
+async def cb_role_leave(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    role_id = int(q.data.split(":")[1])
+
+    d = load()
+    remember(d, q.from_user)
+    role = next((r for r in d["roles"] if r["id"] == role_id), None)
+    if not role:
+        save(d)
+        await q.answer("Роль не найдена", show_alert=True)
+        return
+
+    uid = q.from_user.id
+    if uid not in role_users(role):
+        await q.answer("Ты не записан на эту роль")
+        return
+
+    ok, err = apply_action(d, uid, "role", {"id": role_id})
+    save(d)
+    if not ok:
+        await q.answer(err, show_alert=True)
+        return
+
+    await q.answer("Вышел из роли")
     await q.edit_message_text(roles_text(d), reply_markup=role_kb(d))
 
 
@@ -1824,7 +1942,8 @@ def register_handlers(app: Application) -> None:
     app.add_handler(CallbackQueryHandler(cb_approve, pattern=r"^(appr|rjct)_\d+$"))
     app.add_handler(CallbackQueryHandler(cb_pref, pattern=r"^pref:\d+:\d+$"))
     app.add_handler(CallbackQueryHandler(cb_shop, pattern=r"^shop:\d+$"))
-    app.add_handler(CallbackQueryHandler(cb_role, pattern=r"^role:\d+$"))
+    app.add_handler(CallbackQueryHandler(cb_role_take, pattern=r"^role_take:\d+$"))
+    app.add_handler(CallbackQueryHandler(cb_role_leave, pattern=r"^role_leave:\d+$"))
     app.add_handler(CallbackQueryHandler(cb_paid, pattern=r"^paid_toggle$"))
     app.add_error_handler(on_error)
 

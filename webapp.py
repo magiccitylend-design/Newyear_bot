@@ -94,6 +94,31 @@ button.icon:active{opacity:.6}
   margin:9px 0;background:color-mix(in srgb,var(--accent) 8%,transparent);
 }
 .editrow input{margin-bottom:7px}
+.votes-ro{display:flex;gap:6px;flex:0 0 auto;align-items:center}
+.vbadge{
+  display:inline-flex;align-items:center;gap:3px;
+  background:rgba(255,255,255,.06);border:1px solid var(--line);
+  border-radius:999px;padding:4px 10px;font-size:12.5px;
+  font-variant-numeric:tabular-nums;white-space:nowrap;
+}
+.vbadge.bad{color:var(--hint)}
+.rolerow{
+  display:flex;align-items:flex-start;gap:10px;
+  padding:11px 0;border-bottom:1px solid var(--line);
+}
+.rolerow:last-child{border-bottom:none}
+.rolerow .grow{flex:1;min-width:0}
+.people{display:flex;flex-wrap:wrap;gap:5px;margin-top:7px}
+.person{
+  display:inline-flex;align-items:center;gap:4px;
+  background:rgba(255,255,255,.07);border:1px solid var(--line);
+  border-radius:999px;padding:3px 9px;font-size:12.5px;
+}
+.person.me{background:color-mix(in srgb,var(--accent) 25%,transparent);border-color:var(--accent)}
+.xg{
+  background:none;border:none;color:var(--hint);font-size:14px;
+  line-height:1;padding:0 0 0 1px;cursor:pointer;
+}
 button.btn.small{padding:9px;font-size:13.5px;margin-top:0}
 button.btn[disabled]{opacity:.45}
 .pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11.5px;font-weight:600;margin-left:6px}
@@ -210,44 +235,79 @@ function paintWho(){
 function viewMenu(){
   if (!S) return '<div class="card"><div class="skel"></div><div class="skel"></div></div>';
 
+  var approved = [], pending = [];
+  for (var i=0;i<S.dishes.length;i++){
+    if (S.dishes[i].approved) approved.push(S.dishes[i]);
+    else pending.push(S.dishes[i]);
+  }
+
   var h = "";
 
-  if (S.menu.length) {
-    h += '<div class="card"><h2>' + (S.finalized ? "🏁 Финальное меню" : "📋 Утверждено") + '</h2>';
-    for (var i=0;i<S.menu.length;i++){
-      h += '<div class="row"><div class="grow"><div class="name">🎄 ' + esc(S.menu[i]) + '</div></div></div>';
+  // ── утверждённые ──
+  if (approved.length) {
+    h += '<div class="card"><h2>' +
+         (S.finalized ? "🏁 Финальное меню" : "✅ Утверждено (" + approved.length + ")") +
+         '</h2>';
+    for (var a=0;a<approved.length;a++){
+      var ad = approved[a];
+      h += '<div class="row">' +
+           '<div class="grow"><div class="name">✅ ' + esc(ad.name) + '</div>' +
+           '<div class="sub">предложил: ' + esc(ad.author || "—") + '</div></div>' +
+           '<div class="votes-ro">' +
+           '<span class="vbadge">👍 ' + ad.up + '</span>' +
+           (ad.down ? '<span class="vbadge bad">👎 ' + ad.down + '</span>' : '') +
+           '</div>' +
+           (S.me.admin && !S.finalized
+             ? '<button class="icon" title="Убрать из меню" data-act="approve" data-id="' +
+               ad.id + '" data-yes="0">✕</button>'
+             : '') +
+           '</div>';
     }
     h += '</div>';
   }
 
+  // ── предложения (только неутверждённые) ──
   if (!S.dishes.length) {
     h += '<div class="empty">Предложений пока нет.<br>В чате: <b>/suggest Оливье</b></div>';
-  } else {
-    h += '<div class="card"><h2>Предложения (' + S.dishes.length + ')</h2>';
-    for (var j=0;j<S.dishes.length;j++){
-      var d = S.dishes[j];
+  } else if (pending.length) {
+    h += '<div class="card"><h2>Предложения (' + pending.length + ')</h2>';
+    for (var j=0;j<pending.length;j++){
+      var d = pending[j];
       h += '<div class="row">' +
-           '<div class="grow"><div class="name">' + esc(d.name) +
-           (d.approved ? '<span class="pill ok">в меню</span>' : '') + '</div>' +
+           '<div class="grow"><div class="name">🔲 ' + esc(d.name) + '</div>' +
            '<div class="sub">предложил: ' + esc(d.author || "—") + '</div></div>' +
            '<div class="vote">' +
-           '<button class="' + (d.my_up?"on":"") + '" data-act="vote" data-id="' + d.id + '" data-dir="up">👍 ' + d.up + '</button>' +
-           '<button class="' + (d.my_down?"on":"") + '" data-act="vote" data-id="' + d.id + '" data-dir="down">👎 ' + d.down + '</button>' +
+           '<button class="' + (d.my_up?"on":"") + '" data-act="vote" data-id="' + d.id +
+           '" data-dir="up">👍 ' + d.up + '</button>' +
+           '<button class="' + (d.my_down?"on":"") + '" data-act="vote" data-id="' + d.id +
+           '" data-dir="down">👎 ' + d.down + '</button>' +
            '</div></div>';
     }
     h += '</div>';
+  } else {
+    h += '<div class="card"><h2>Предложения</h2>' +
+         '<div class="mini" style="margin:0">Все предложения разобраны 🎉 ' +
+         'Новые появятся здесь.</div></div>';
+  }
 
-    if (S.me.admin && !S.finalized) {
-      h += '<div class="card"><h2>Админ: утверждение</h2>';
-      for (var k=0;k<S.dishes.length;k++){
-        var e = S.dishes[k];
-        h += '<div class="row"><div class="grow"><div class="name">' + esc(e.name) + '</div></div>' +
+  // ── панель админа: только неутверждённые ──
+  if (S.me.admin && !S.finalized) {
+    if (pending.length) {
+      h += '<div class="card"><h2>Ждут решения (' + pending.length + ')</h2>';
+      for (var q=0;q<pending.length;q++){
+        var e = pending[q];
+        h += '<div class="row"><div class="grow"><div class="name">🔲 ' + esc(e.name) + '</div>' +
+             '<div class="sub">👍 ' + e.up + ' · 👎 ' + e.down + '</div></div>' +
              '<div class="vote">' +
              '<button data-act="approve" data-id="' + e.id + '" data-yes="1">✅</button>' +
              '<button data-act="approve" data-id="' + e.id + '" data-yes="0">❌</button>' +
              '</div></div>';
       }
       h += '</div>';
+    } else {
+      h += '<div class="card"><h2>Ждут решения</h2>' +
+           '<div class="mini" style="margin:0">Все блюда разобраны 🎉 ' +
+           'Новые появятся здесь.</div></div>';
     }
   }
 
@@ -420,18 +480,44 @@ function viewRoles(){
   if (!S.roles.length) {
     return '<div class="empty">Ролей нет.<br><br>В чате:<br><b>/roles Уборка у Казаха | Закупка еды | Готовка | Мангал</b></div>';
   }
+
   var h = '<div class="card"><h2>Обязанности</h2>';
+
   for (var i=0;i<S.roles.length;i++){
     var r = S.roles[i];
-    h += '<div class="row">' +
-         '<div class="grow"><div class="name">' + (r.who ? "🔒 " : "🔓 ") + esc(r.name) + '</div>' +
-         '<div class="sub">' + (r.who ? esc(r.who) : "свободно") + '</div></div>' +
-         (r.who && !r.mine ? '' :
-           '<button class="btn small ghost" style="width:auto;padding:8px 12px" data-act="role" data-id="' + r.id + '">' +
-           (r.mine ? "Освободить" : "Взять") + '</button>') +
+    var cnt = r.count || 0;
+    var icon = cnt ? "🔒" : "🔓";
+
+    h += '<div class="rolerow">' +
+         '<div class="grow">' +
+         '<div class="name">' + icon + ' ' + esc(r.name) +
+         (cnt ? '<span class="pill ok">' + cnt + '</span>' : '') + '</div>';
+
+    if (cnt) {
+      h += '<div class="people">';
+      for (var u=0; u<r.users.length; u++){
+        var p = r.users[u];
+        h += '<span class="person' + (p.id === S.me.id ? ' me' : '') + '">' + esc(p.name) +
+             (S.me.admin
+               ? '<button class="xg" data-act="role_kick" data-id="' + r.id + '" data-uid="' + p.id + '">×</button>'
+               : '') +
+             '</span>';
+      }
+      h += '</div>';
+    } else {
+      h += '<div class="sub">свободно — записывайся первым</div>';
+    }
+
+    h += '</div>' +
+         (r.mine
+           ? '<button class="btn small ghost" style="width:auto;padding:8px 12px" data-act="role_leave" data-id="' + r.id + '">Выйти</button>'
+           : '<button class="btn small" style="width:auto;padding:8px 12px;margin:0" data-act="role_join" data-id="' + r.id + '">Записаться</button>') +
          '</div>';
   }
+
   h += '</div>';
+  h += '<div class="mini" style="text-align:center;padding:2px 0 14px">' +
+       'В одну роль можно записаться несколькими — например, на мангал вдвоём.</div>';
   return h;
 }
 
@@ -502,8 +588,12 @@ document.getElementById("view").addEventListener("click", function(e){
     act("paid", {});
   } else if (a === "shop") {
     act("shop_toggle", {id: +el.getAttribute("data-id")});
-  } else if (a === "role") {
+  } else if (a === "role_join") {
     act("role", {id: +el.getAttribute("data-id")});
+  } else if (a === "role_leave") {
+    act("role", {id: +el.getAttribute("data-id")});
+  } else if (a === "role_kick") {
+    act("role_kick", {id: +el.getAttribute("data-id"), user_id: +el.getAttribute("data-uid")});
   } else if (a === "shop_edit_open") {
     EDIT = +el.getAttribute("data-id");
     paint();
