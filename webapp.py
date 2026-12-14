@@ -413,7 +413,7 @@ function viewShop(){
     for (var c=0;c<S.shop.length;c++) if (S.shop[c].taken) done++;
 
     h += '<div class="card"><h2>Закупки — ' + done + ' из ' + S.shop.length +
-         ' · на ' + S.people + ' чел.</h2>';
+         '</h2>';
 
     for (var i=0;i<S.shop.length;i++){
       var s = S.shop[i];
@@ -431,7 +431,7 @@ function viewShop(){
 
       h += '<div class="row">' +
            '<div class="grow"><div class="name">' + (s.taken ? "✅ " : "⬜ ") + esc(s.name) + '</div>' +
-           '<div class="sub">' + (s.qty ? esc(s.qty) : "кол-во не задано") +
+           '<div class="sub">' + (s.qty ? esc(s.qty) : '') +
            (s.by ? ' · взял: ' + esc(s.by) : '') +
            (s.auto && s.src ? ' · <span style="opacity:.7">из: ' + esc(s.src) + '</span>' : '') +
            '</div></div>' +
@@ -463,14 +463,6 @@ function viewShop(){
   }
 
   if (S.me.admin) {
-    h += '<div class="card"><h2>На сколько человек считаем</h2>' +
-         '<div style="display:flex;gap:8px;align-items:center">' +
-         '<input id="p-people" type="number" inputmode="numeric" value="' + S.people + '" style="margin:0">' +
-         '<button class="btn small" id="p-save" style="width:auto;white-space:nowrap;padding:11px 14px">Пересчитать</button>' +
-         '</div>' +
-         '<div class="admin-note">Граммовки пересчитаются из утверждённых блюд. ' +
-         'Ручные позиции и правки останутся как есть.</div></div>';
-
     h += '<div class="card"><h2>Добавить вручную</h2>' +
          '<input id="s-name" type="text" placeholder="Мангал, Уголь, Мясо">' +
          '<input id="s-qty" type="text" placeholder="Кол-во (необязательно), напр. 5 кг">' +
@@ -561,12 +553,6 @@ function bind(){
     act("shop_add", {name: nm});
   };
 
-  var pp = document.getElementById("p-save");
-  if (pp) pp.onclick = function(){
-    var v = document.getElementById("p-people").value;
-    if (!v) return;
-    act("people", {value: v});
-  };
 }
 
 document.getElementById("tabs").addEventListener("click", function(e){
