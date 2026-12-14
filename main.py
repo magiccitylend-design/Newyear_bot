@@ -1,33 +1,74 @@
 #!/usr/bin/env python3
 """
-🎄 Новогодний Колпак — Telegram бот для согласования стола
-Разделы • алкоголь • деньги • напоминания • чеклист • роли
+🎄 Новогодний Колпак — v3
+Telegram-бот + Mini App (веб-панель) в одном сервисе.
+
+Запуск:  BOT_TOKEN=... python main.py
+Переменные окружения:
+  BOT_TOKEN       — токен бота (обязательно)
+  DATA_DIR        — папка для menu_data.json (по умолчанию ".")
+  PORT            — порт веб-сервера (Railway даёт сам)
+  WEBAPP_URL      — публичный https-адрес; на Railway определится сам
+  ADMIN_IDS       — Telegram ID админов через запятую (по умолчанию 513738383)
 """
 
-import json
 import os
+import json
+import hmac
+import hashlib
+import asyncio
 import logging
 from datetime import datetime, time as dtime
+from urllib.parse import parse_qsl
 
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from aiohttp import web
+
+from telegram import (
+    Update,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    WebAppInfo,
+    MenuButtonWebApp,
+)
 from telegram.ext import (
     Application,
     CommandHandler,
     CallbackQueryHandler,
-    MessageHandler,
-    filters,
     ContextTypes,
 )
 
-logging.basicConfig(
-    format="%(asctime)s  %(levelname)-8s  %(message)s",
-    level=logging.INFO,
-)
+from webapp import HTML_PAGE
+
+logging.basicConfig(format="%(asctime)s  %(levelname)-8s  %(message)s", level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 TOKEN = os.environ.get("BOT_TOKEN", "")
 DATA_DIR = os.environ.get("DATA_DIR", ".")
 DATA_FILE = os.path.join(DATA_DIR, "menu_data.json")
+PORT = int(os.environ.get("PORT", "8080"))
+
+
+def _parse_admins() -> set:
+    raw = os.environ.get("ADMIN_IDS", "513738383")
+    out = set()
+    for p in raw.replace(";", ",").split(","):
+        p = p.strip()
+        if p.isdigit():
+            out.add(int(p))
+    return out or {513738383}
+
+
+ADMIN_IDS = _parse_admins()
+
+
+def public_url() -> str:
+    u = os.environ.get("WEBAPP_URL", "").strip()
+    if u:
+        return u.rstrip("/")
+    dom = os.environ.get("RAILWAY_PUBLIC_DOMAIN", "").strip()
+    if dom:
+        return "https://" + dom.strip("/")
+    return ""
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -38,13 +79,13 @@ def default_state() -> dict:
     return {
         "_id": 1,
         "finalized": False,
-        "dishes": [],      # блюда-предложения
-        "polls": [],       # опросы один-из-многих
-        "menu": [],        # утверждённые блюда
-        "cats": [],        # разделы: {"id","name","items":[{"name","users":[]}]}
-        "shop": [],        # чеклист: {"id","name","taken","by"}
-        "roles": [],       # роли: {"id","name","uid","uname"}
-        "members": {},     # известные участники: {"uid": {"name","username"}}
+        "dishes": [],
+        "polls": [],
+        "menu": [],
+        "cats": [],
+        "shop": [],
+        "roles": [],
+        "members": {},
         "money": {
             "total": 0,
             "people": 0,
@@ -59,23 +100,28 @@ def default_state() -> dict:
 
 def load() -> dict:
     base = default_state()
-    if os.path.exists(DATA_FILE):
+    if not os.path.exists(DATA_FILE):
+        return base
+    try:
         with open(DATA_FILE, encoding="utf-8") as f:
             data = json.load(f)
-        for k, v in base.items():
-            if k not in data:
-                data[k] = v
-        for k, v in base["money"].items():
-            if k not in data["money"]:
-                data["money"][k] = v
-        return data
-    return base
+    except (json.JSONDecodeError, OSError):
+        logger.warning("Данные повреждены, начинаю с чистого листа")
+        return base
+
+    for k, v in base.items():
+        data.setdefault(k, v)
+    for k, v in base["money"].items():
+        data["money"].setdefault(k, v)
+    return data
 
 
 def save(d: dict) -> None:
     os.makedirs(DATA_DIR, exist_ok=True)
-    with open(DATA_FILE, "w", encoding="utf-8") as f:
+    tmp = DATA_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(d, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, DATA_FILE)
 
 
 def next_id(d: dict) -> int:
@@ -89,9 +135,9 @@ def next_id(d: dict) -> int:
 # ══════════════════════════════════════════════════════════════════════════════
 
 def remember(d: dict, user) -> None:
-    """Запоминаем всех, кто пользовался ботом — для списков должников."""
-    uname = f"@{user.username}" if user.username else ""
-    d["members"][str(user.id)] = {"name": user.first_name or "Гость", "username": uname}
+    uname = f"@{user.username}" if getattr(user, "username", None) else ""
+    name = getattr(user, "first_name", None) or "Гость"
+    d["members"][str(user.id)] = {"name": name, "username": uname}
 
 
 def label(d: dict, uid) -> str:
@@ -101,21 +147,57 @@ def label(d: dict, uid) -> str:
     return m["username"] or m["name"]
 
 
-def who_string(d: dict, uids: list) -> str:
+def who_string(d: dict, uids) -> str:
+    uids = [u for u in uids if str(u) in d["members"]]
     if not uids:
         return "—"
     return ", ".join(label(d, u) for u in uids)
 
 
-def parse_deadline(s: str):
-    s = s.strip()
-    for fmt, need_year in (("%d.%m.%Y", False), ("%d.%m.%y", False), ("%d.%m", True), ("%d/%m", True)):
+def is_admin(uid) -> bool:
+    try:
+        return int(uid) in ADMIN_IDS
+    except (TypeError, ValueError):
+        return False
+
+
+def paid_ids(d: dict) -> list:
+    out = []
+    for u in d["money"]["paid"]:
         try:
-            dt = datetime.strptime(s, fmt)
-            if need_year:
-                dt = dt.replace(year=datetime.now().year)
-                if dt.date() < datetime.now().date():
-                    dt = dt.replace(year=dt.year + 1)
+            ui = int(u)
+        except (TypeError, ValueError):
+            continue
+        if ui not in out:
+            out.append(ui)
+    return out
+
+
+def unpaid_ids(d: dict) -> list:
+    paid = paid_ids(d)
+    out = []
+    for key in d["members"]:
+        try:
+            ui = int(key)
+        except ValueError:
+            continue
+        if ui not in paid:
+            out.append(ui)
+    return out
+
+
+def parse_deadline(s: str):
+    s = (s or "").strip()
+    for fmt in ("%d.%m.%Y", "%d.%m.%y", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(s, fmt)
+        except ValueError:
+            continue
+    for fmt in ("%d.%m", "%d/%m"):
+        try:
+            dt = datetime.strptime(s, fmt).replace(year=datetime.now().year)
+            if dt.date() < datetime.now().date():
+                dt = dt.replace(year=dt.year + 1)
             return dt
         except ValueError:
             continue
@@ -138,102 +220,434 @@ def days_left(deadline: str) -> str:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-#  /start  /help
+#  СОСТОЯНИЕ ДЛЯ MINI APP
+# ══════════════════════════════════════════════════════════════════════════════
+
+def build_state(d: dict, uid: int) -> dict:
+    cats = []
+    for c in d["cats"]:
+        items = []
+        for it in c["items"]:
+            users = [int(u) for u in it["users"]]
+            items.append({
+                "name": it["name"],
+                "count": len(users),
+                "users": [label(d, u) for u in users],
+                "mine": uid in users,
+            })
+        cats.append({"id": c["id"], "name": c["name"], "items": items})
+
+    dishes = [{
+        "id": x["id"],
+        "name": x["name"],
+        "up": len(x["up"]),
+        "down": len(x["down"]),
+        "approved": x["approved"],
+        "author": x.get("author", ""),
+        "my_up": uid in [int(u) for u in x["up"]],
+        "my_down": uid in [int(u) for u in x["down"]],
+    } for x in d["dishes"]]
+
+    shop = [{
+        "id": s["id"],
+        "name": s["name"],
+        "taken": s["taken"],
+        "by": label(d, s["by"]) if s.get("by") else "",
+    } for s in d["shop"]]
+
+    roles = [{
+        "id": r["id"],
+        "name": r["name"],
+        "who": label(d, r["uid"]) if r.get("uid") else "",
+        "mine": r.get("uid") == uid,
+    } for r in d["roles"]]
+
+    m = d["money"]
+    paid = paid_ids(d)
+    unpaid = unpaid_ids(d)
+
+    return {
+        "me": {"id": uid, "name": label(d, uid), "admin": is_admin(uid)},
+        "finalized": d["finalized"],
+        "menu": d["menu"],
+        "dishes": dishes,
+        "cats": cats,
+        "shop": shop,
+        "roles": roles,
+        "money": {
+            "total": m["total"],
+            "people": m["people"],
+            "per": m["per"],
+            "deadline": m["deadline"],
+            "deadline_note": days_left(m["deadline"]),
+            "paid": [label(d, u) for u in paid],
+            "unpaid": [label(d, u) for u in unpaid],
+            "i_paid": uid in paid,
+            "remind_time": m.get("remind_time", ""),
+        },
+        "members_count": len(d["members"]),
+    }
+
+
+def apply_action(d: dict, uid: int, action: str, p: dict):
+    """Возвращает (ok, error). Меняет d в памяти."""
+    if action == "pref":
+        cat = next((c for c in d["cats"] if c["id"] == p.get("cat_id")), None)
+        if not cat or not (0 <= p.get("idx", -1) < len(cat["items"])):
+            return False, "Раздел не найден"
+        item = cat["items"][p["idx"]]
+        users = [int(u) for u in item["users"]]
+        if uid in users:
+            users.remove(uid)
+        else:
+            users.append(uid)
+        item["users"] = users
+        return True, None
+
+    if action == "vote":
+        if d["finalized"]:
+            return False, "Меню уже закрыто"
+        dish = next((x for x in d["dishes"] if x["id"] == p.get("dish_id")), None)
+        if not dish:
+            return False, "Блюдо не найдено"
+        up = [int(u) for u in dish["up"]]
+        down = [int(u) for u in dish["down"]]
+        if p.get("dir") == "up":
+            if uid in up:
+                up.remove(uid)
+            else:
+                up.append(uid)
+                if uid in down:
+                    down.remove(uid)
+        else:
+            if uid in down:
+                down.remove(uid)
+            else:
+                down.append(uid)
+                if uid in up:
+                    up.remove(uid)
+        dish["up"], dish["down"] = up, down
+        return True, None
+
+    if action == "approve":
+        if not is_admin(uid):
+            return False, "Только админ может утверждать блюда"
+        dish = next((x for x in d["dishes"] if x["id"] == p.get("dish_id")), None)
+        if not dish:
+            return False, "Блюдо не найдено"
+        if p.get("approve"):
+            dish["approved"] = True
+            if dish["name"] not in d["menu"]:
+                d["menu"].append(dish["name"])
+        else:
+            dish["approved"] = False
+            if dish["name"] in d["menu"]:
+                d["menu"].remove(dish["name"])
+        return True, None
+
+    if action == "finalize":
+        if not is_admin(uid):
+            return False, "Только админ может закрыть меню"
+        if d["finalized"]:
+            return False, "Меню уже закрыто"
+        if not d["menu"]:
+            return False, "Сначала утверди хотя бы одно блюдо"
+        d["finalized"] = True
+        return True, None
+
+    if action == "unfinalize":
+        if not is_admin(uid):
+            return False, "Только админ"
+        d["finalized"] = False
+        return True, None
+
+    if action == "paid":
+        m = d["money"]
+        if not m["total"]:
+            return False, "Сначала задайте сумму"
+        paid = paid_ids(d)
+        if uid in paid:
+            paid.remove(uid)
+        else:
+            paid.append(uid)
+        m["paid"] = paid
+        return True, None
+
+    if action == "money":
+        if not is_admin(uid):
+            return False, "Только админ может менять сумму"
+        try:
+            total = int(float(str(p.get("total", "")).replace(",", ".")))
+            people = int(float(str(p.get("people", "")).replace(",", ".")))
+        except ValueError:
+            return False, "Введи числа: сумму и количество человек"
+        if total <= 0 or people <= 0:
+            return False, "Сумма и число человек должны быть больше нуля"
+        deadline = ""
+        raw_dl = str(p.get("deadline", "")).strip()
+        if raw_dl:
+            dt = parse_deadline(raw_dl)
+            if not dt:
+                return False, "Не понял дату. Пример: 25.12"
+            deadline = dt.strftime("%d.%m.%Y")
+        d["money"].update({
+            "total": total,
+            "people": people,
+            "per": -(-total // people),
+            "deadline": deadline,
+            "paid": [],
+            "chat_id": p.get("chat_id") or d["money"].get("chat_id"),
+            "remind_time": d["money"].get("remind_time", ""),
+        })
+        return True, None
+
+    if action == "shop_toggle":
+        item = next((s for s in d["shop"] if s["id"] == p.get("id")), None)
+        if not item:
+            return False, "Пункт не найден"
+        item["taken"] = not item["taken"]
+        item["by"] = uid if item["taken"] else None
+        return True, None
+
+    if action == "shop_add":
+        if not is_admin(uid):
+            return False, "Только админ может добавлять в список"
+        raw = str(p.get("name", "")).strip()
+        names = [x.strip() for x in raw.replace("\n", ",").split(",") if x.strip()]
+        if not names:
+            return False, "Напиши, что купить"
+        for n in names:
+            if any(s["name"].lower() == n.lower() for s in d["shop"]):
+                continue
+            d["shop"].append({"id": next_id(d), "name": n, "taken": False, "by": None})
+        return True, None
+
+    if action == "role":
+        role = next((r for r in d["roles"] if r["id"] == p.get("id")), None)
+        if not role:
+            return False, "Роль не найдена"
+        cur = role.get("uid")
+        if cur is None:
+            role["uid"] = uid
+        elif int(cur) == uid:
+            role["uid"] = None
+        else:
+            return False, f"Уже занято: {label(d, cur)}"
+        return True, None
+
+    return False, "Неизвестное действие"
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  ПРОВЕРКА initData ОТ TELEGRAM
+# ══════════════════════════════════════════════════════════════════════════════
+
+def check_init_data(init_data: str):
+    if not init_data or not TOKEN:
+        return None
+    try:
+        pairs = parse_qsl(init_data, strict_parsing=True)
+    except ValueError:
+        return None
+    data = dict(pairs)
+    received = data.pop("hash", "")
+    if not received:
+        return None
+
+    dcs = "\n".join(f"{k}={v}" for k, v in sorted(data.items()))
+    secret = hmac.new(b"WebAppData", TOKEN.encode(), hashlib.sha256).digest()
+    calc = hmac.new(secret, dcs.encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(calc, received):
+        logger.warning("initData: подпись не совпала")
+        return None
+
+    try:
+        auth_date = int(data.get("auth_date", "0"))
+    except ValueError:
+        auth_date = 0
+    if auth_date and (datetime.now().timestamp() - auth_date) > 86400:
+        logger.warning("initData: устарела")
+        return None
+
+    try:
+        return json.loads(data.get("user", "{}")) or None
+    except json.JSONDecodeError:
+        return None
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  ВЕБ-СЕРВЕР
+# ══════════════════════════════════════════════════════════════════════════════
+
+async def handle_index(request: web.Request) -> web.Response:
+    return web.Response(text=HTML_PAGE, content_type="text/html", charset="utf-8",
+                        headers={"Cache-Control": "no-cache"})
+
+
+async def handle_health(request: web.Request) -> web.Response:
+    return web.json_response({"ok": True})
+
+
+async def _auth(request: web.Request):
+    try:
+        body = await request.json()
+    except (json.JSONDecodeError, ValueError):
+        return None, web.json_response({"ok": False, "error": "Плохой запрос"}, status=400)
+    user = check_init_data(str(body.get("initData", "")))
+    if not user:
+        return None, web.json_response({"ok": False, "error": "Открой через кнопку в боте"}, status=401)
+    return (body, user), None
+
+
+async def handle_state(request: web.Request) -> web.Response:
+    parsed, err = await _auth(request)
+    if err:
+        return err
+    body, user = parsed
+
+    d = load()
+    remember(d, type("U", (), {"id": user["id"], "first_name": user.get("first_name"),
+                              "username": user.get("username")})())
+    save(d)
+    return web.json_response({"ok": True, "state": build_state(d, int(user["id"]))})
+
+
+async def handle_action(request: web.Request) -> web.Response:
+    parsed, err = await _auth(request)
+    if err:
+        return err
+    body, user = parsed
+
+    uid = int(user["id"])
+    d = load()
+    remember(d, type("U", (), {"id": uid, "first_name": user.get("first_name"),
+                              "username": user.get("username")})())
+
+    ok, error = apply_action(d, uid, str(body.get("action", "")), body.get("payload") or {})
+    if ok:
+        save(d)
+    else:
+        save(d)
+
+    return web.json_response({
+        "ok": ok,
+        "error": error,
+        "state": build_state(d, uid),
+    })
+
+
+def build_web_app() -> web.Application:
+    app = web.Application()
+    app.router.add_get("/", handle_index)
+    app.router.add_get("/health", handle_health)
+    app.router.add_post("/api/state", handle_state)
+    app.router.add_post("/api/action", handle_action)
+    return app
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  БОТ — тексты
 # ══════════════════════════════════════════════════════════════════════════════
 
 HELP = """🎄 ЧТО УМЕЕТ БОТ
 
+Открыть красивую панель: /app
+
 🍽 БЛЮДА
 /suggest Оливье — предложить блюдо
 /list — все блюда с кнопками 👍/👎
-/approve — утвердить блюда в меню
+/approve — утвердить блюда в меню (админ)
 /menu — текущее меню
-/finalize — закрыть меню
+/finalize — закрыть меню (админ)
 /poll Картошка | Пюре | Отварная — опрос
 
 🍖 РАЗДЕЛЫ «КТО ЧТО БУДЕТ»
-/cat Мясо | Курица | Свинина — создать раздел
+/cat Мясо | Курица | Свинина
 /cat Алкоголь | Водка | Пиво | Шампанское | Текила | Не пью
 /cats — все разделы с кнопками выбора
-/who — кто что выбрал, текстом
+/who — кто что выбрал
 
 💰 ДЕНЬГИ
-/money 5000 8 25.12 — всего, человек, до какого числа
+/money 5000 8 25.12 — всего, человек, до какого числа (админ)
 /money — статус: кто сдал, кто нет
-/calc 5000/8 — калькулятор (можно 8*500)
+/calc 5000/8 — калькулятор
 /remind — напомнить должникам
 /auto 20:00 — ежедневное автонапоминание
-/auto off — выключить автонапоминание
+/auto off — выключить
 
 🛒 ЧЕКЛИСТ ПОКУПОК
-/buy Мангал — добавить пункт
-/buy Мангал, Уголь, Мясо — несколько сразу
+/buy Мангал, Уголь, Мясо
 /shop — список с галочками
 /shopclear — убрать отмеченное
 
-🧹 РОЛИ И ОБЯЗАННОСТИ
-/roles Уборка у Казаха | Закупка еды | Готовка | Мангал — создать
+🧹 РОЛИ
+/roles Уборка у Казаха | Закупка еды | Готовка | Мангал
 /roles — список с кнопкой «Взять»
 
-🗑 /reset — сбросить ВСЁ"""
+🗑 /reset да — сбросить ВСЁ"""
 
 
-async def cmd_start(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
+async def cmd_start(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     d = load()
     remember(d, update.effective_user)
     save(d)
-    await update.message.reply_text(
-        "🎄 Привет! Я помогу согласовать новогодний стол.\n\n" + HELP
-    )
+    await update.message.reply_text("🎄 Привет! Я помогу согласовать новогодний стол.\n\n" + HELP)
 
 
-async def cmd_help(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
+async def cmd_help(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(HELP)
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  БЛЮДА
-# ══════════════════════════════════════════════════════════════════════════════
+async def cmd_app(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
+    url = public_url()
+    if not url:
+        await update.message.reply_text(
+            "Не знаю публичный адрес.\n\n"
+            "Задай переменную WEBAPP_URL (например https://твой-сервис.up.railway.app) "
+            "и перезапусти сервис."
+        )
+        return
 
-async def cmd_suggest(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton(
+        "🎄 Открыть панель", web_app=WebAppInfo(url=url + "/")
+    )]])
+    await update.message.reply_text("Жми кнопку ниже 👇", reply_markup=kb)
+
+
+# ── блюда ─────────────────────────────────────────────────────────────────────
+
+async def cmd_suggest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     d = load()
     remember(d, update.effective_user)
     if d["finalized"]:
         save(d)
-        await update.message.reply_text("🏁 Меню уже финализировано, новые предложения не принимаются.")
+        await update.message.reply_text("🏁 Меню уже закрыто, новые предложения не принимаются.")
         return
 
     name = " ".join(ctx.args).strip()
     if not name:
         save(d)
-        await update.message.reply_text("Укажи название блюда:\n/suggest Салат Оливье")
+        await update.message.reply_text("Укажи название:\n/suggest Салат Оливье")
         return
-
     if any(x["name"].lower() == name.lower() for x in d["dishes"]):
         save(d)
         await update.message.reply_text(f"«{name}» уже есть в списке!")
         return
 
     d["dishes"].append({
-        "id": next_id(d),
-        "name": name,
+        "id": next_id(d), "name": name,
         "author": label(d, update.effective_user.id),
-        "up": [],
-        "down": [],
-        "approved": False,
+        "up": [], "down": [], "approved": False,
     })
     save(d)
-    await update.message.reply_text(
-        f"✅ Добавлено: {name}\nПосмотреть всё и проголосовать: /list"
-    )
+    await update.message.reply_text(f"✅ Добавлено: {name}\nСмотреть: /list")
 
 
 def dish_text(dish: dict) -> str:
-    status = "✅" if dish["approved"] else "🔲"
     return (
-        f"{status} {dish['name']}\n"
+        f"{'✅' if dish['approved'] else '🔲'} {dish['name']}\n"
         f"👍 {len(dish['up'])}   👎 {len(dish['down'])}\n"
-        f"предложил: {dish['author']}"
+        f"предложил: {dish.get('author', '')}"
     )
 
 
@@ -244,7 +658,7 @@ def vote_kb(dish: dict) -> InlineKeyboardMarkup:
     ]])
 
 
-async def cmd_list(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
+async def cmd_list(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     d = load()
     remember(d, update.effective_user)
     save(d)
@@ -260,51 +674,31 @@ async def cmd_list(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
         )
 
 
-async def cb_vote(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
+async def cb_vote(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
 
     action, dish_id = q.data.split("_", 1)
-    dish_id = int(dish_id)
-
     d = load()
     remember(d, q.from_user)
-    if d["finalized"]:
-        save(d)
-        await q.answer("Меню уже финализировано!", show_alert=True)
-        return
 
-    dish = next((x for x in d["dishes"] if x["id"] == dish_id), None)
-    if not dish:
-        save(d)
-        return
-
-    uid = q.from_user.id
-    if action == "up":
-        if uid in dish["up"]:
-            dish["up"].remove(uid)
-        else:
-            dish["up"].append(uid)
-            if uid in dish["down"]:
-                dish["down"].remove(uid)
-    else:
-        if uid in dish["down"]:
-            dish["down"].remove(uid)
-        else:
-            dish["down"].append(uid)
-            if uid in dish["up"]:
-                dish["up"].remove(uid)
-
+    ok, err = apply_action(d, q.from_user.id, "vote", {"dish_id": int(dish_id), "dir": action})
     save(d)
-    await q.edit_message_text(dish_text(dish), reply_markup=vote_kb(dish))
+    if not ok:
+        await q.answer(err, show_alert=True)
+        return
+
+    dish = next((x for x in d["dishes"] if x["id"] == int(dish_id)), None)
+    if dish:
+        await q.edit_message_text(dish_text(dish), reply_markup=vote_kb(dish))
 
 
-async def cmd_poll(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+async def cmd_poll(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     d = load()
     remember(d, update.effective_user)
     if d["finalized"]:
         save(d)
-        await update.message.reply_text("🏁 Меню финализировано.")
+        await update.message.reply_text("🏁 Меню закрыто.")
         return
 
     parts = [p.strip() for p in " ".join(ctx.args).split("|") if p.strip()]
@@ -319,12 +713,10 @@ async def cmd_poll(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     question, options = parts[0], parts[1:]
     poll_id = next_id(d)
     d["polls"].append({
-        "id": poll_id,
-        "question": question,
+        "id": poll_id, "question": question,
         "options": {opt: [] for opt in options},
         "author": label(d, update.effective_user.id),
-        "chat_id": update.effective_chat.id,
-        "msg_id": None,
+        "chat_id": update.effective_chat.id, "msg_id": None,
     })
     save(d)
 
@@ -343,7 +735,7 @@ async def cmd_poll(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     save(d)
 
 
-async def cb_poll(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
+async def cb_poll(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
 
@@ -354,7 +746,7 @@ async def cb_poll(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
     remember(d, q.from_user)
     if d["finalized"]:
         save(d)
-        await q.answer("Меню финализировано!", show_alert=True)
+        await q.answer("Меню закрыто!", show_alert=True)
         return
 
     poll_obj = next((p for p in d["polls"] if p["id"] == poll_id), None)
@@ -369,17 +761,16 @@ async def cb_poll(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
     uid = q.from_user.id
     for opt in options:
-        if uid in poll_obj["options"][opt]:
-            poll_obj["options"][opt].remove(uid)
+        poll_obj["options"][opt] = [u for u in poll_obj["options"][opt] if int(u) != uid]
     poll_obj["options"][options[opt_idx]].append(uid)
     save(d)
 
     kb, total = [], 0
     for i, opt in enumerate(options):
-        cnt = len(poll_obj["options"][opt])
-        total += cnt
-        mark = "✅ " if uid in poll_obj["options"][opt] else ""
-        kb.append([InlineKeyboardButton(f"{mark}{opt}  ({cnt})", callback_data=f"poll_{poll_id}_{i}")])
+        users = poll_obj["options"][opt]
+        total += len(users)
+        mark = "✅ " if uid in [int(u) for u in users] else ""
+        kb.append([InlineKeyboardButton(f"{mark}{opt}  ({len(users)})", callback_data=f"poll_{poll_id}_{i}")])
 
     await q.edit_message_text(
         f"🗳 {poll_obj['question']}\nопрос от {poll_obj['author']}  •  голосов: {total}\n\n"
@@ -388,14 +779,14 @@ async def cb_poll(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
     )
 
 
-async def cmd_approve(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
+async def cmd_approve(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     d = load()
     remember(d, update.effective_user)
     pending = [x for x in d["dishes"] if not x["approved"]]
     save(d)
 
     if not pending:
-        await update.message.reply_text("Все блюда утверждены или список пуст.\nТекущее меню: /menu")
+        await update.message.reply_text("Все блюда утверждены или список пуст.\nМеню: /menu")
         return
 
     await update.message.reply_text(f"✅ Утверждение блюд ({len(pending)}):")
@@ -408,94 +799,88 @@ async def cmd_approve(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text(
             f"🔲 {dish['name']}\n👍 {len(dish['up'])}   👎 {len(dish['down'])}"
             f"   (рейтинг: {'+' if score >= 0 else ''}{score})\n"
-            f"предложил: {dish['author']}",
+            f"предложил: {dish.get('author', '')}",
             reply_markup=kb,
         )
 
 
-async def cb_approve(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
+async def cb_approve(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    await q.answer()
-
     action, dish_id = q.data.split("_", 1)
-    dish_id = int(dish_id)
 
     d = load()
     remember(d, q.from_user)
-    dish = next((x for x in d["dishes"] if x["id"] == dish_id), None)
-    if not dish:
-        save(d)
+    ok, err = apply_action(d, q.from_user.id, "approve",
+                           {"dish_id": int(dish_id), "approve": action == "appr"})
+    save(d)
+
+    if not ok:
+        await q.answer(err, show_alert=True)
         return
-
-    if action == "appr":
-        dish["approved"] = True
-        if dish["name"] not in d["menu"]:
-            d["menu"].append(dish["name"])
-        save(d)
-        await q.edit_message_text(f"✅ {dish['name']} — добавлено в меню!")
-    else:
-        dish["approved"] = False
-        if dish["name"] in d["menu"]:
-            d["menu"].remove(dish["name"])
-        save(d)
-        await q.edit_message_text(f"❌ {dish['name']} — отклонено.")
+    await q.answer("Готово")
+    dish = next((x for x in d["dishes"] if x["id"] == int(dish_id)), None)
+    if dish:
+        text = (f"✅ {dish['name']} — добавлено в меню!" if action == "appr"
+                else f"❌ {dish['name']} — отклонено.")
+        await q.edit_message_text(text)
 
 
-async def cmd_menu(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
+async def cmd_menu(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     d = load()
     remember(d, update.effective_user)
     save(d)
 
     if not d["menu"]:
-        await update.message.reply_text(
-            "Меню пока пустое.\n\nУтверди блюда через /approve или добавь через /suggest"
-        )
+        await update.message.reply_text("Меню пустое.\n\nУтверди блюда: /approve")
         return
-
     header = "🏁 ФИНАЛЬНОЕ МЕНЮ 🥂" if d["finalized"] else "📋 Текущее меню"
     items = "\n".join(f"🎄  {i}" for i in d["menu"])
-    hint = "" if d["finalized"] else "\n\nЗакрыть меню: /finalize"
+    hint = "" if d["finalized"] else "\n\nЗакрыть: /finalize"
     await update.message.reply_text(f"{header}\n\n{items}\n\nИтого: {len(d['menu'])} блюд{hint}")
 
 
-async def cmd_finalize(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
+async def cmd_finalize(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     d = load()
     remember(d, update.effective_user)
-
     if d["finalized"]:
         save(d)
-        await update.message.reply_text("Меню уже финализировано! 🏁")
+        await update.message.reply_text("Меню уже закрыто! 🏁")
+        return
+    if not is_admin(update.effective_user.id):
+        save(d)
+        await update.message.reply_text("Закрыть меню может только админ.")
+        return
+    if not d["menu"]:
+        save(d)
+        await update.message.reply_text("Сначала утверди хотя бы одно блюдо: /approve")
         return
 
     d["finalized"] = True
     save(d)
-
-    if d["menu"]:
-        items = "\n".join(f"🎄  {i}" for i in d["menu"])
-        text = f"🏁 Меню закрыто! С Новым годом! 🥂🎆\n\n{items}\n\nВкусного вам стола!"
-    else:
-        text = "🏁 Меню финализировано (список пустой)."
-    await update.message.reply_text(text)
+    items = "\n".join(f"🎄  {i}" for i in d["menu"])
+    await update.message.reply_text(
+        f"🏁 Меню закрыто! С Новым годом! 🥂🎆\n\n{items}\n\nВкусного вам стола!"
+    )
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  РАЗДЕЛЫ — «кто что будет есть / пить»
-#  Создание: /cat Мясо | Курица | Свинина
-# ══════════════════════════════════════════════════════════════════════════════
+# ── разделы ───────────────────────────────────────────────────────────────────
 
-async def cmd_cat(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+async def cmd_cat(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     d = load()
     remember(d, update.effective_user)
+
+    if not is_admin(update.effective_user.id):
+        save(d)
+        await update.message.reply_text("Создавать разделы может только админ.")
+        return
 
     parts = [p.strip() for p in " ".join(ctx.args).split("|") if p.strip()]
     if len(parts) < 2:
         save(d)
         await update.message.reply_text(
-            "Формат: /cat Название раздела | Вариант 1 | Вариант 2\n\n"
-            "Примеры:\n"
-            "/cat Мясо | Курица | Свинина\n"
-            "/cat Алкоголь | Водка | Пиво | Шампанское | Текила | Не пью\n"
-            "/cat Гарнир | Пюре | Отварная | Запечённая"
+            "Формат: /cat Название | Вариант 1 | Вариант 2\n\n"
+            "Примеры:\n/cat Мясо | Курица | Свинина\n"
+            "/cat Алкоголь | Водка | Пиво | Шампанское | Текила | Не пью"
         )
         return
 
@@ -507,15 +892,12 @@ async def cmd_cat(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         for it in items:
             if it.lower() not in have:
                 existing["items"].append({"name": it, "users": []})
-        cat = existing
-        msg = f"➕ Варианты добавлены в раздел «{cat_name}»"
+        msg = f"➕ Варианты добавлены в «{cat_name}»"
     else:
-        cat = {
-            "id": next_id(d),
-            "name": cat_name,
+        d["cats"].append({
+            "id": next_id(d), "name": cat_name,
             "items": [{"name": it, "users": []} for it in items],
-        }
-        d["cats"].append(cat)
+        })
         msg = f"✅ Раздел «{cat_name}» создан"
 
     save(d)
@@ -523,19 +905,20 @@ async def cmd_cat(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 def cat_text(d: dict, cat: dict) -> str:
-    lines = [f"🍽 РАЗДЕЛ: {cat['name']}", "Отметь, что будешь есть/пить — всё остальное всё равно будет на столе.", ""]
+    lines = [f"🍽 РАЗДЕЛ: {cat['name']}",
+             "Отметь, что будешь есть/пить — остальное всё равно будет на столе.", ""]
     for it in cat["items"]:
-        n = len(it["users"])
-        people = who_string(d, it["users"]) if n else "никто пока не выбрал"
-        lines.append(f"{'🟢' if n else '⚪'} {it['name']} — {n}: {people}")
+        users = [int(u) for u in it["users"]]
+        people = who_string(d, users) if users else "никто пока не выбрал"
+        lines.append(f"{'🟢' if users else '⚪'} {it['name']} — {len(users)}: {people}")
     return "\n".join(lines)
 
 
 def cat_kb(cat: dict) -> InlineKeyboardMarkup:
     rows, row = [], []
     for i, it in enumerate(cat["items"]):
-        n = len(it["users"])
-        row.append(InlineKeyboardButton(f"{it['name']} ({n})", callback_data=f"pref:{cat['id']}:{i}"))
+        row.append(InlineKeyboardButton(
+            f"{it['name']} ({len(it['users'])})", callback_data=f"pref:{cat['id']}:{i}"))
         if len(row) == 2:
             rows.append(row)
             row = []
@@ -544,15 +927,14 @@ def cat_kb(cat: dict) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
-async def cmd_cats(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+async def cmd_cats(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     d = load()
     remember(d, update.effective_user)
     save(d)
 
     if not d["cats"]:
         await update.message.reply_text(
-            "Разделов пока нет.\n\nСоздай, например:\n"
-            "/cat Мясо | Курица | Свинина\n"
+            "Разделов нет. Создай:\n/cat Мясо | Курица | Свинина\n"
             "/cat Алкоголь | Водка | Пиво | Шампанское | Текила | Не пью"
         )
         return
@@ -562,84 +944,69 @@ async def cmd_cats(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if target:
         cats = [c for c in cats if target in c["name"].lower()]
         if not cats:
-            await update.message.reply_text("Раздел не найден. /cats — все разделы")
+            await update.message.reply_text("Раздел не найден. /cats — все")
             return
 
     for cat in cats:
         await update.message.reply_text(cat_text(d, cat), reply_markup=cat_kb(cat))
 
 
-async def cb_pref(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
+async def cb_pref(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
 
     _, cat_id, idx = q.data.split(":")
-    cat_id, idx = int(cat_id), int(idx)
-
     d = load()
     remember(d, q.from_user)
-    cat = next((c for c in d["cats"] if c["id"] == cat_id), None)
-    if not cat or idx >= len(cat["items"]):
-        save(d)
+    ok, err = apply_action(d, q.from_user.id, "pref",
+                           {"cat_id": int(cat_id), "idx": int(idx)})
+    save(d)
+    if not ok:
+        await q.answer(err, show_alert=True)
         return
 
-    uid = q.from_user.id
-    item = cat["items"][idx]
-    if uid in item["users"]:
-        item["users"].remove(uid)
-    else:
-        item["users"].append(uid)
-    save(d)
-
-    await q.edit_message_text(cat_text(d, cat), reply_markup=cat_kb(cat))
+    cat = next((c for c in d["cats"] if c["id"] == int(cat_id)), None)
+    if cat:
+        await q.edit_message_text(cat_text(d, cat), reply_markup=cat_kb(cat))
 
 
-async def cmd_who(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
+async def cmd_who(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     d = load()
     remember(d, update.effective_user)
     save(d)
 
     if not d["cats"]:
-        await update.message.reply_text("Разделов пока нет. Создай: /cat Мясо | Курица | Свинина")
+        await update.message.reply_text("Разделов нет. /cat Мясо | Курица | Свинина")
         return
 
     chunks = []
     for cat in d["cats"]:
         lines = [f"📌 {cat['name']}"]
         for it in cat["items"]:
-            lines.append(f"  • {it['name']}: {who_string(d, it['users'])}")
+            lines.append(f"  • {it['name']}: {who_string(d, [int(u) for u in it['users']])}")
         chunks.append("\n".join(lines))
-
     await update.message.reply_text("👥 КТО ЧТО ВЫБРАЛ\n\n" + "\n\n".join(chunks))
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  ДЕНЬГИ
-# ══════════════════════════════════════════════════════════════════════════════
+# ── деньги ────────────────────────────────────────────────────────────────────
 
 def money_text(d: dict) -> str:
     m = d["money"]
     if not m["total"]:
-        return (
-            "💰 ДЕНЬГИ\n\nЕщё не посчитано.\n\n"
-            "Задать: /money 5000 8 25.12\n"
-            "(всего, человек, до какого числа — дата необязательна)\n\n"
-            "Калькулятор: /calc 5000/8 или /calc 8*500"
-        )
+        return ("💰 ДЕНЬГИ\n\nЕщё не посчитано.\n\n"
+                "Задать: /money 5000 8 25.12\n"
+                "(всего, человек, до какого числа)\n\n"
+                "Калькулятор: /calc 5000/8")
 
-    paid = [u for u in m["paid"] if u in d["members"]]
-    unpaid = [u for u in d["members"] if u not in m["paid"]]
-
-    lines = [
-        "💰 СКИДЫВАЕМСЯ",
-        "",
-        f"Всего нужно: {m['total']} ₽",
-        f"Человек: {m['people']}",
-        f"С каждого: {m['per']} ₽",
-        "",
-        f"✅ Сдали ({len(paid)}): {who_string(d, paid)}" if paid else "✅ Сдали: пока никто",
-        f"❌ Не сдали ({len(unpaid)}): {who_string(d, unpaid)}" if unpaid else "❌ Не сдали: все сдали, красавцы!",
-    ]
+    paid = paid_ids(d)
+    unpaid = unpaid_ids(d)
+    lines = ["💰 СКИДЫВАЕМСЯ", "",
+             f"Всего нужно: {m['total']} ₽",
+             f"Человек: {m['people']}",
+             f"С каждого: {m['per']} ₽", "",
+             f"✅ Сдали ({len(paid)}): {who_string(d, paid)}" if paid else "✅ Сдали: пока никто",
+             f"❌ Не сдали ({len(unpaid)}): {who_string(d, unpaid)}" if unpaid
+             else "❌ Не сдали: все сдали, красавцы!"]
     dl = days_left(m["deadline"])
     if dl:
         lines += ["", dl]
@@ -648,61 +1015,35 @@ def money_text(d: dict) -> str:
 
 def money_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([[InlineKeyboardButton(
-        "✅ Я скинул / снять отметку", callback_data="paid_toggle"
-    )]])
+        "✅ Я скинул / снять отметку", callback_data="paid_toggle")]])
 
 
-async def cmd_money(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+async def cmd_money(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     d = load()
     remember(d, update.effective_user)
 
-    raw = " ".join(ctx.args).replace("|", " ")
-    nums = raw.split()
+    nums = " ".join(ctx.args).replace("|", " ").split()
 
     if len(nums) >= 2:
-        try:
-            total = int(float(nums[0]))
-            people = int(float(nums[1]))
-        except ValueError:
+        if not is_admin(update.effective_user.id):
             save(d)
-            await update.message.reply_text(
-                "Формат: /money 5000 8 25.12\n(всего, человек, дата — дата необязательна)"
-            )
+            await update.message.reply_text("Сумму задаёт только админ.")
             return
-
-        if people <= 0:
-            save(d)
-            await update.message.reply_text("Человек должно быть больше нуля.")
-            return
-
-        per = -(-total // people)  # округление вверх
-        deadline = ""
-        if len(nums) >= 3:
-            dt = parse_deadline(nums[2])
-            if dt:
-                deadline = dt.strftime("%d.%m.%Y")
-            else:
-                save(d)
-                await update.message.reply_text(
-                    "Не понял дату. Пиши так: 25.12 или 25.12.2026"
-                )
-                return
-
-        d["money"] = {
-            "total": total,
-            "people": people,
-            "per": per,
-            "deadline": deadline,
-            "paid": [],
-            "chat_id": update.effective_chat.id,
-            "remind_time": d["money"].get("remind_time", ""),
-        }
+        payload = {"total": nums[0], "people": nums[1],
+                   "deadline": nums[2] if len(nums) >= 3 else "",
+                   "chat_id": update.effective_chat.id}
+        ok, err = apply_action(d, update.effective_user.id, "money", payload)
         save(d)
+        if not ok:
+            await update.message.reply_text(err)
+            return
 
-        extra = f"\n\nРазница от округления: {per * people - total} ₽."
+        m = d["money"]
+        extra = m["per"] * m["people"] - m["total"]
         await update.message.reply_text(
-            f"Считаем: {total} ₽ на {people} чел.\n"
-            f"👉 С каждого: {per} ₽{extra}\n\n" + money_text(d),
+            f"Считаем: {m['total']} ₽ на {m['people']} чел.\n"
+            f"👉 С каждого: {m['per']} ₽" + (f"\nЗапас от округления: {extra} ₽" if extra else "")
+            + "\n\n" + money_text(d),
             reply_markup=money_kb(),
         )
         return
@@ -711,100 +1052,75 @@ async def cmd_money(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(money_text(d), reply_markup=money_kb())
 
 
-async def cb_paid(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
+async def cb_paid(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    await q.answer()
-
     d = load()
     remember(d, q.from_user)
-    m = d["money"]
-    uid = str(q.from_user.id)
-
-    if not m["total"]:
-        save(d)
-        await q.answer("Сначала задайте сумму: /money 5000 8", show_alert=True)
-        return
-
-    if uid in m["paid"]:
-        m["paid"].remove(uid)
-        await q.answer("Отметка снята")
-    else:
-        m["paid"].append(uid)
-        await q.answer("Отмечено, что ты скинул 👍")
-
+    ok, err = apply_action(d, q.from_user.id, "paid", {})
     save(d)
+    if not ok:
+        await q.answer(err, show_alert=True)
+        return
+    await q.answer("Отмечено" if q.from_user.id in paid_ids(d) else "Отметка снята")
     await q.edit_message_text(money_text(d), reply_markup=money_kb())
 
 
-async def cmd_calc(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    raw = " ".join(ctx.args).replace(" ", "")
-    d = load()
-    remember(d, update.effective_user)
-    save(d)
-
+async def cmd_calc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    raw = " ".join(ctx.args).replace(" ", "").replace(",", ".")
     if not raw:
-        await update.message.reply_text("Примеры:\n/calc 5000/8 — сколько с человека\n/calc 8*500 — общая сумма")
+        await update.message.reply_text(
+            "Примеры:\n/calc 5000/8 — сколько с человека\n/calc 8*500 — общая сумма")
         return
-
     try:
         if "/" in raw:
             a, b = raw.split("/", 1)
-            a, b = float(a), float(b)
-            if b == 0:
+            fa, fb = float(a), float(b)
+            if fb == 0:
                 raise ZeroDivisionError
-            res = a / b
-            text = f"{a:g} / {b:g} = {res:.2f}".rstrip("0").rstrip(".")
-            rounded = -(-int(a) // int(b))
-            text += f"\n\n👉 Округлить вверх: {rounded} ₽ с человека"
+            res = fa / fb
+            text = f"{fa:g} / {fb:g} = {res:.2f}".rstrip("0").rstrip(".")
+            text += f"\n\n👉 Округлить вверх: {-(-int(fa) // int(fb))} ₽ с человека"
         elif "*" in raw:
             a, b = raw.split("*", 1)
-            res = float(a) * float(b)
-            text = f"{a} × {b} = {res:g}"
+            text = f"{float(a):g} × {float(b):g} = {float(a) * float(b):g}"
         else:
             await update.message.reply_text("Нужен знак / или *. Пример: /calc 5000/8")
             return
     except (ValueError, ZeroDivisionError):
         await update.message.reply_text("Не смог посчитать. Пример: /calc 5000/8")
         return
-
     await update.message.reply_text(text)
 
 
-async def cmd_remind(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
+async def cmd_remind(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     d = load()
     remember(d, update.effective_user)
     m = d["money"]
-
     if not m["total"]:
         save(d)
         await update.message.reply_text("Сначала задай сумму: /money 5000 8 25.12")
         return
 
-    unpaid = [u for u in d["members"] if u not in m["paid"]]
+    unpaid = unpaid_ids(d)
     save(d)
-
     if not unpaid:
         await update.message.reply_text("Все сдали! 🎉")
         return
 
-    dl = days_left(m["deadline"])
-    text = (
-        f"🔔 НАПОМИНАНИЕ\n\n"
-        f"Скинуться нужно по {m['per']} ₽.\n"
-        f"{dl}\n\n"
-        f"Ещё не сдали ({len(unpaid)}):\n" +
-        "\n".join(f"  • {label(d, u)}" for u in unpaid) +
-        "\n\nОтметить оплату: /money"
+    await update.message.reply_text(
+        f"🔔 НАПОМИНАНИЕ\n\nСкинуться по {m['per']} ₽.\n{days_left(m['deadline'])}\n\n"
+        f"Ещё не сдали ({len(unpaid)}):\n"
+        + "\n".join(f"  • {label(d, u)}" for u in unpaid)
+        + "\n\nОтметить оплату: /money"
     )
-    await update.message.reply_text(text)
 
 
-async def cmd_auto(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+async def cmd_auto(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     d = load()
     remember(d, update.effective_user)
     arg = " ".join(ctx.args).strip().lower()
 
-    if arg in ("off", "выкл", "стоп"):
+    if arg in ("off", "выкл", "стоп", "нет"):
         d["money"]["remind_time"] = ""
         save(d)
         await update.message.reply_text("🔕 Автонапоминание выключено.")
@@ -815,8 +1131,7 @@ async def cmd_auto(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         save(d)
         await update.message.reply_text(
             f"Автонапоминание: {'каждый день в ' + cur if cur else 'выключено'}\n\n"
-            "Включить: /auto 20:00\nВыключить: /auto off"
-        )
+            "Включить: /auto 20:00\nВыключить: /auto off")
         return
 
     try:
@@ -825,7 +1140,7 @@ async def cmd_auto(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         assert 0 <= hh < 24 and 0 <= mm < 60
     except (ValueError, AssertionError):
         save(d)
-        await update.message.reply_text("Формат времени: /auto 20:00")
+        await update.message.reply_text("Формат: /auto 20:00")
         return
 
     d["money"]["remind_time"] = f"{hh:02d}:{mm:02d}"
@@ -833,91 +1148,71 @@ async def cmd_auto(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     save(d)
     schedule_reminder(ctx.application, update.effective_chat.id, hh, mm)
     await update.message.reply_text(
-        f"⏰ Готово! Каждый день в {hh:02d}:{mm:02d} буду напоминать, кто не сдал.\n"
-        "Выключить: /auto off"
-    )
+        f"⏰ Готово! Каждый день в {hh:02d}:{mm:02d} напомню, кто не сдал.\nВыключить: /auto off")
 
 
-async def daily_reminder(context: ContextTypes.DEFAULT_TYPE) -> None:
+async def daily_reminder(context: ContextTypes.DEFAULT_TYPE):
     d = load()
     m = d["money"]
     chat_id = m.get("chat_id")
     if not chat_id or not m["total"]:
         return
-    unpaid = [u for u in d["members"] if u not in m["paid"]]
+    unpaid = unpaid_ids(d)
     if not unpaid:
         return
-
-    dl = days_left(m["deadline"])
-    text = (
-        f"🔔 Напоминание: скинуться по {m['per']} ₽\n{dl}\n\n"
-        f"Не сдали ({len(unpaid)}): " + who_string(d, unpaid) + "\n\nОтметить: /money"
-    )
     try:
-        await context.bot.send_message(chat_id, text)
+        await context.bot.send_message(
+            chat_id,
+            f"🔔 Напоминание: скинуться по {m['per']} ₽\n{days_left(m['deadline'])}\n\n"
+            f"Не сдали ({len(unpaid)}): {who_string(d, unpaid)}\n\nОтметить: /money",
+        )
     except Exception as e:
-        logger.warning("Не смог отправить напоминание: %s", e)
+        logger.warning("Напоминание не ушло: %s", e)
 
 
 def schedule_reminder(app, chat_id: int, hh: int, mm: int) -> None:
     jq = getattr(app, "job_queue", None)
     if not jq:
-        logger.warning("JobQueue недоступен — автонапоминание не включится")
+        logger.warning("JobQueue нет — автонапоминание не включится")
         return
     for job in jq.get_jobs_by_name("daily_remind"):
         job.schedule_removal()
     jq.run_daily(daily_reminder, time=dtime(hour=hh, minute=mm), name="daily_remind")
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  ЧЕКЛИСТ ПОКУПОК
-# ══════════════════════════════════════════════════════════════════════════════
+# ── чеклист ───────────────────────────────────────────────────────────────────
 
-async def cmd_buy(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+async def cmd_buy(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     d = load()
     remember(d, update.effective_user)
-
-    raw = " ".join(ctx.args)
-    items = [x.strip() for x in raw.replace("\n", ",").split(",") if x.strip()]
-    if not items:
+    if not is_admin(update.effective_user.id):
         save(d)
         await update.message.reply_text(
-            "Что купить?\n\n/buy Мангал\n/buy Мангал, Уголь, Мясо"
-        )
+            "Список меняет только админ.\nОтмечать купленное можно кнопками в /shop.")
         return
 
-    added = []
-    for name in items:
-        if any(s["name"].lower() == name.lower() for s in d["shop"]):
-            continue
-        d["shop"].append({"id": next_id(d), "name": name, "taken": False, "by": None})
-        added.append(name)
-
+    ok, err = apply_action(d, update.effective_user.id, "shop_add",
+                           {"name": " ".join(ctx.args)})
     save(d)
-    if added:
-        await update.message.reply_text(
-            "🛒 Добавлено в список: " + ", ".join(added) + "\n\nСмотреть: /shop"
-        )
-    else:
-        await update.message.reply_text("Всё это уже есть в списке. /shop")
+    if not ok:
+        await update.message.reply_text(err + "\n\nПример: /buy Мангал, Уголь, Мясо")
+        return
+    await update.message.reply_text("🛒 Добавлено. Смотреть: /shop")
 
 
 def shop_text(d: dict) -> str:
     if not d["shop"]:
         return "🛒 Список пуст.\n\nДобавь: /buy Мангал, Уголь, Мясо"
-
     done = [s for s in d["shop"] if s["taken"]]
     left = [s for s in d["shop"] if not s["taken"]]
-
     lines = [f"🛒 СПИСОК ЗАКУПОК  ({len(done)}/{len(d['shop'])} готово)", ""]
     if left:
         lines.append("КУПИТЬ:")
-        for s in left:
-            lines.append(f"  ⬜ {s['name']}")
+        lines += [f"  ⬜ {s['name']}" for s in left]
     if done:
         lines += ["", "УЖЕ ВЗЯЛИ:"]
         for s in done:
-            who = label(d, s["by"]) if s["by"] else ""
+            who = label(d, s["by"]) if s.get("by") else ""
             lines.append(f"  ✅ {s['name']}" + (f" — {who}" if who else ""))
     return "\n".join(lines)
 
@@ -925,8 +1220,8 @@ def shop_text(d: dict) -> str:
 def shop_kb(d: dict) -> InlineKeyboardMarkup:
     rows, row = [], []
     for s in d["shop"]:
-        mark = "✅" if s["taken"] else "⬜"
-        row.append(InlineKeyboardButton(f"{mark} {s['name']}", callback_data=f"shop:{s['id']}"))
+        row.append(InlineKeyboardButton(
+            f"{'✅' if s['taken'] else '⬜'} {s['name']}", callback_data=f"shop:{s['id']}"))
         if len(row) == 2:
             rows.append(row)
             row = []
@@ -935,56 +1230,56 @@ def shop_kb(d: dict) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
-async def cmd_shop(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
+async def cmd_shop(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     d = load()
     remember(d, update.effective_user)
     save(d)
-
     if not d["shop"]:
         await update.message.reply_text(shop_text(d))
         return
     await update.message.reply_text(shop_text(d), reply_markup=shop_kb(d))
 
 
-async def cb_shop(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
+async def cb_shop(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    await q.answer()
-
     item_id = int(q.data.split(":")[1])
     d = load()
     remember(d, q.from_user)
-
-    item = next((s for s in d["shop"] if s["id"] == item_id), None)
-    if not item:
-        save(d)
-        return
-
-    item["taken"] = not item["taken"]
-    item["by"] = str(q.from_user.id) if item["taken"] else None
+    ok, err = apply_action(d, q.from_user.id, "shop_toggle", {"id": item_id})
     save(d)
+    if not ok:
+        await q.answer(err, show_alert=True)
+        return
+    await q.answer("Отмечено")
     await q.edit_message_text(shop_text(d), reply_markup=shop_kb(d))
 
 
-async def cmd_shopclear(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
+async def cmd_shopclear(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     d = load()
     remember(d, update.effective_user)
+    if not is_admin(update.effective_user.id):
+        save(d)
+        await update.message.reply_text("Чистить список может только админ.")
+        return
     before = len(d["shop"])
     d["shop"] = [s for s in d["shop"] if not s["taken"]]
     save(d)
-    await update.message.reply_text(f"🧹 Убрано отмеченного: {before - len(d['shop'])}. Осталось: {len(d['shop'])}")
+    await update.message.reply_text(
+        f"🧹 Убрано: {before - len(d['shop'])}. Осталось: {len(d['shop'])}")
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  РОЛИ / ОБЯЗАННОСТИ
-# ══════════════════════════════════════════════════════════════════════════════
+# ── роли ──────────────────────────────────────────────────────────────────────
 
-async def cmd_roles(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+async def cmd_roles(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     d = load()
     remember(d, update.effective_user)
 
     parts = [p.strip() for p in " ".join(ctx.args).split("|") if p.strip()]
-
     if parts:
+        if not is_admin(update.effective_user.id):
+            save(d)
+            await update.message.reply_text("Создавать роли может только админ.")
+            return
         added = []
         for name in parts:
             if any(r["name"].lower() == name.lower() for r in d["roles"]):
@@ -992,31 +1287,22 @@ async def cmd_roles(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
             d["roles"].append({"id": next_id(d), "name": name, "uid": None})
             added.append(name)
         save(d)
-        if added:
-            await update.message.reply_text(
-                "🧹 Роли созданы: " + ", ".join(added) +
-                "\n\nРазобрать: /roles"
-            )
-        else:
-            await update.message.reply_text("Такие роли уже есть. /roles")
+        await update.message.reply_text(
+            "🧹 Роли созданы: " + ", ".join(added) + "\n\nРазобрать: /roles" if added
+            else "Такие роли уже есть. /roles")
         return
 
     save(d)
     if not d["roles"]:
         await update.message.reply_text(
-            "Ролей пока нет.\n\nСоздать:\n"
-            "/roles Уборка у Казаха | Закупка еды | Готовка | Мангал"
-        )
+            "Ролей нет. Создать:\n/roles Уборка у Казаха | Закупка еды | Готовка | Мангал")
         return
 
-    free = [r for r in d["roles"] if not r["uid"]]
     lines = ["🧹 ОБЯЗАННОСТИ", ""]
     for r in d["roles"]:
-        if r["uid"]:
-            lines.append(f"🔒 {r['name']} — {label(d, r['uid'])}")
-        else:
-            lines.append(f"🔓 {r['name']} — свободно")
-    if not free:
+        lines.append(f"🔒 {r['name']} — {label(d, r['uid'])}" if r.get("uid")
+                     else f"🔓 {r['name']} — свободно")
+    if all(r.get("uid") for r in d["roles"]):
         lines += ["", "Все роли разобраны 🎉"]
     await update.message.reply_text("\n".join(lines), reply_markup=role_kb(d))
 
@@ -1024,63 +1310,50 @@ async def cmd_roles(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 def role_kb(d: dict) -> InlineKeyboardMarkup:
     rows = []
     for r in d["roles"]:
-        if r["uid"]:
-            rows.append([InlineKeyboardButton(f"🔓 Освободить: {r['name']}", callback_data=f"role:{r['id']}")])
+        if r.get("uid"):
+            rows.append([InlineKeyboardButton(
+                f"🔓 Освободить: {r['name']}", callback_data=f"role:{r['id']}")])
         else:
-            rows.append([InlineKeyboardButton(f"✋ Взять: {r['name']}", callback_data=f"role:{r['id']}")])
+            rows.append([InlineKeyboardButton(
+                f"✋ Взять: {r['name']}", callback_data=f"role:{r['id']}")])
     return InlineKeyboardMarkup(rows)
 
 
-async def cb_role(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
+async def cb_role(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    await q.answer()
-
     role_id = int(q.data.split(":")[1])
     d = load()
     remember(d, q.from_user)
+    before = next((r for r in d["roles"] if r["id"] == role_id), None)
+    took = before and before.get("uid") in (None, q.from_user.id)
 
-    role = next((r for r in d["roles"] if r["id"] == role_id), None)
-    if not role:
-        save(d)
-        return
-
-    uid = q.from_user.id
-    if role["uid"] == uid:
-        role["uid"] = None
-        msg = "Ты освободил роль"
-    elif role["uid"] is None:
-        role["uid"] = uid
-        msg = f"Ты взял роль: {role['name']}"
-    elif role["uid"] == str(uid):
-        role["uid"] = None
-        msg = "Ты освободил роль"
-    else:
-        save(d)
-        await q.answer(f"Занято: {label(d, role['uid'])}", show_alert=True)
-        return
-
+    ok, err = apply_action(d, q.from_user.id, "role", {"id": role_id})
     save(d)
+    if not ok:
+        await q.answer(err, show_alert=True)
+        return
 
+    await q.answer("Взято 👍" if took else "Освобождено")
     lines = ["🧹 ОБЯЗАННОСТИ", ""]
     for r in d["roles"]:
-        lines.append(f"🔒 {r['name']} — {label(d, r['uid'])}" if r["uid"]
+        lines.append(f"🔒 {r['name']} — {label(d, r['uid'])}" if r.get("uid")
                      else f"🔓 {r['name']} — свободно")
     await q.edit_message_text("\n".join(lines), reply_markup=role_kb(d))
-    await q.answer(msg)
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  СБРОС
-# ══════════════════════════════════════════════════════════════════════════════
+# ── сброс ─────────────────────────────────────────────────────────────────────
 
-async def cmd_reset(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+async def cmd_reset(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     d = load()
+    if not is_admin(update.effective_user.id):
+        save(d)
+        await update.message.reply_text("Сбросить всё может только админ.")
+        return
     if " ".join(ctx.args).strip().lower() not in ("да", "yes", "подтверждаю"):
         save(d)
         await update.message.reply_text(
-            "⚠️ Это удалит ВСЁ: блюда, разделы, деньги, чеклист, роли.\n\n"
-            "Если точно уверен — напиши: /reset да"
-        )
+            "⚠️ Удалит ВСЁ: блюда, разделы, деньги, чеклист, роли.\n\n"
+            "Если точно уверен: /reset да")
         return
     if os.path.exists(DATA_FILE):
         os.remove(DATA_FILE)
@@ -1088,18 +1361,18 @@ async def cmd_reset(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if jq:
         for job in jq.get_jobs_by_name("daily_remind"):
             job.schedule_removal()
-    await update.message.reply_text("🗑 Всё сброшено. Начинаем заново!\n\n/start")
+    await update.message.reply_text("🗑 Всё сброшено.\n\n/start")
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-#  ОШИБКИ И ЗАПУСК
+#  ЗАПУСК
 # ══════════════════════════════════════════════════════════════════════════════
 
-async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
     logger.error("Ошибка при обработке:", exc_info=context.error)
 
 
-async def post_init(app) -> None:
+async def post_init(app: Application):
     d = load()
     m = d["money"]
     if m.get("remind_time") and m.get("chat_id"):
@@ -1110,50 +1383,31 @@ async def post_init(app) -> None:
         except Exception as e:
             logger.warning("Не смог восстановить напоминание: %s", e)
 
+    url = public_url()
+    if url:
+        try:
+            await app.bot.set_chat_menu_button(
+                menu_button=MenuButtonWebApp(text="Меню", web_app=WebAppInfo(url=url + "/")))
+            logger.info("Кнопка меню установлена: %s/", url)
+        except Exception as e:
+            logger.warning("Не смог поставить кнопку меню: %s", e)
+    else:
+        logger.warning("Публичный адрес неизвестен — Mini App кнопка не установлена")
 
-def main() -> None:
-    if not TOKEN:
-        print("❌ Нет токена! Задай переменную окружения BOT_TOKEN")
-        return
 
-    print(f"📁 Данные: {DATA_FILE}")
+def register_handlers(app: Application) -> None:
+    cmds = [
+        ("start", cmd_start), ("help", cmd_help), ("app", cmd_app),
+        ("suggest", cmd_suggest), ("list", cmd_list), ("poll", cmd_poll),
+        ("approve", cmd_approve), ("menu", cmd_menu), ("finalize", cmd_finalize),
+        ("cat", cmd_cat), ("cats", cmd_cats), ("who", cmd_who),
+        ("money", cmd_money), ("calc", cmd_calc), ("remind", cmd_remind), ("auto", cmd_auto),
+        ("buy", cmd_buy), ("shop", cmd_shop), ("shopclear", cmd_shopclear),
+        ("roles", cmd_roles), ("reset", cmd_reset),
+    ]
+    for name, fn in cmds:
+        app.add_handler(CommandHandler(name, fn))
 
-    app = Application.builder().token(TOKEN).post_init(post_init).build()
-
-    app.add_handler(CommandHandler("start", cmd_start))
-    app.add_handler(CommandHandler("help", cmd_help))
-
-    # блюда
-    app.add_handler(CommandHandler("suggest", cmd_suggest))
-    app.add_handler(CommandHandler("list", cmd_list))
-    app.add_handler(CommandHandler("poll", cmd_poll))
-    app.add_handler(CommandHandler("approve", cmd_approve))
-    app.add_handler(CommandHandler("menu", cmd_menu))
-    app.add_handler(CommandHandler("finalize", cmd_finalize))
-
-    # разделы
-    app.add_handler(CommandHandler("cat", cmd_cat))
-    app.add_handler(CommandHandler("cats", cmd_cats))
-    app.add_handler(CommandHandler("who", cmd_who))
-
-    # деньги
-    app.add_handler(CommandHandler("money", cmd_money))
-    app.add_handler(CommandHandler("calc", cmd_calc))
-    app.add_handler(CommandHandler("remind", cmd_remind))
-    app.add_handler(CommandHandler("auto", cmd_auto))
-
-    # чеклист
-    app.add_handler(CommandHandler("buy", cmd_buy))
-    app.add_handler(CommandHandler("shop", cmd_shop))
-    app.add_handler(CommandHandler("shopclear", cmd_shopclear))
-
-    # роли
-    app.add_handler(CommandHandler("roles", cmd_roles))
-
-    # сброс
-    app.add_handler(CommandHandler("reset", cmd_reset))
-
-    # кнопки
     app.add_handler(CallbackQueryHandler(cb_vote, pattern=r"^(up|dn)_\d+$"))
     app.add_handler(CallbackQueryHandler(cb_poll, pattern=r"^poll_\d+_\d+$"))
     app.add_handler(CallbackQueryHandler(cb_approve, pattern=r"^(appr|rjct)_\d+$"))
@@ -1161,12 +1415,45 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(cb_shop, pattern=r"^shop:\d+$"))
     app.add_handler(CallbackQueryHandler(cb_role, pattern=r"^role:\d+$"))
     app.add_handler(CallbackQueryHandler(cb_paid, pattern=r"^paid_toggle$"))
-
     app.add_error_handler(on_error)
 
-    print("🤖  Бот запущен!")
-    app.run_polling(drop_pending_updates=True)
+
+async def main() -> None:
+    if not TOKEN:
+        print("❌ Нет BOT_TOKEN")
+        return
+
+    print(f"📁 Данные: {DATA_FILE}")
+    print(f"👤 Админы: {sorted(ADMIN_IDS)}")
+
+    app = Application.builder().token(TOKEN).post_init(post_init).build()
+    register_handlers(app)
+
+    await app.initialize()
+    await app.start()
+    if app.updater:
+        await app.updater.start_polling(drop_pending_updates=True)
+
+    runner = web.AppRunner(build_web_app())
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", PORT)
+    await site.start()
+    logger.info("Веб-сервер слушает порт %s", PORT)
+
+    print("🤖  Бот и панель запущены!")
+
+    try:
+        await asyncio.Event().wait()
+    finally:
+        await runner.cleanup()
+        if app.updater:
+            await app.updater.stop()
+        await app.stop()
+        await app.shutdown()
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass
