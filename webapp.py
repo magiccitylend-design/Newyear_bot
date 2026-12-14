@@ -84,6 +84,16 @@ button.btn{
 }
 button.btn:active{opacity:.85}
 button.btn.ghost{background:transparent;border:1px solid var(--line);color:var(--text)}
+button.icon{
+  background:transparent;border:none;color:var(--hint);font-size:16px;
+  padding:6px 4px;cursor:pointer;line-height:1;flex:0 0 auto;
+}
+button.icon:active{opacity:.6}
+.editrow{
+  border:1px solid var(--accent);border-radius:12px;padding:10px;
+  margin:9px 0;background:color-mix(in srgb,var(--accent) 8%,transparent);
+}
+.editrow input{margin-bottom:7px}
 button.btn.small{padding:9px;font-size:13.5px;margin-top:0}
 button.btn[disabled]{opacity:.45}
 .pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11.5px;font-weight:600;margin-left:6px}
@@ -126,7 +136,7 @@ if (tg) {
   try { tg.setHeaderColor("secondary_bg_color"); } catch(e) {}
 }
 
-var S = null, TAB = "menu", BUSY = false, ERR = "";
+var S = null, TAB = "menu", BUSY = false, ERR = "", EDIT = null;
 
 var TABS = [
   ["menu",   "🍽 Меню"],
@@ -326,31 +336,82 @@ function viewMoney(){
 
 function viewShop(){
   if (!S) return '<div class="card"><div class="skel"></div><div class="skel"></div></div>';
+
   var h = "";
+
   if (!S.shop.length) {
     h += '<div class="empty">Список пуст.<br>' + (S.me.admin
-      ? '<br>Добавь ниже или в чате: <b>/buy Мангал, Уголь, Мясо</b>'
-      : '<br>Админ добавит список в чате.') + '</div>';
+      ? '<br>Утверди блюда во вкладке «Меню» — продукты подтянутся сами.'
+      : '<br>Админ добавит список.') + '</div>';
   } else {
     var done = 0;
     for (var c=0;c<S.shop.length;c++) if (S.shop[c].taken) done++;
-    h += '<div class="card"><h2>Закупки — ' + done + ' из ' + S.shop.length + '</h2>';
+
+    h += '<div class="card"><h2>Закупки — ' + done + ' из ' + S.shop.length +
+         ' · на ' + S.people + ' чел.</h2>';
+
     for (var i=0;i<S.shop.length;i++){
       var s = S.shop[i];
+
+      if (S.me.admin && EDIT === s.id) {
+        h += '<div class="editrow">' +
+             '<input id="e-name" type="text" value="' + esc(s.name) + '" placeholder="Наименование">' +
+             '<input id="e-qty" type="text" value="' + esc(s.qty||"") + '" placeholder="Кол-во, напр. 2,4 кг">' +
+             '<div style="display:flex;gap:8px">' +
+             '<button class="btn small" data-act="shop_edit_save" data-id="' + s.id + '">Сохранить</button>' +
+             '<button class="btn small ghost" data-act="shop_edit_cancel">Отмена</button>' +
+             '</div></div>';
+        continue;
+      }
+
       h += '<div class="row">' +
            '<div class="grow"><div class="name">' + (s.taken ? "✅ " : "⬜ ") + esc(s.name) + '</div>' +
-           (s.by ? '<div class="sub">взял: ' + esc(s.by) + '</div>' : '') + '</div>' +
-           '<button class="btn small ghost" style="width:auto;padding:8px 12px" data-act="shop" data-id="' + s.id + '">' +
-           (s.taken ? "Снять" : "Взял") + '</button></div>';
+           '<div class="sub">' + (s.qty ? esc(s.qty) : "кол-во не задано") +
+           (s.by ? ' · взял: ' + esc(s.by) : '') +
+           (s.auto && s.src ? ' · <span style="opacity:.7">из: ' + esc(s.src) + '</span>' : '') +
+           '</div></div>' +
+           '<button class="btn small ghost" style="width:auto;padding:8px 11px" data-act="shop" data-id="' + s.id + '">' +
+           (s.taken ? "Снять" : "Взял") + '</button>' +
+           (S.me.admin
+             ? '<button class="icon" data-act="shop_edit_open" data-id="' + s.id + '">✏️</button>' +
+               '<button class="icon" data-act="shop_rm" data-id="' + s.id + '">🗑</button>'
+             : '') +
+           '</div>';
     }
     h += '</div>';
   }
 
-  if (S.me.admin) {
-    h += '<div class="card"><h2>Добавить (админ)</h2>' +
-         '<input id="s-name" type="text" placeholder="Мангал, Уголь, Мясо">' +
-         '<button class="btn small" id="s-add">Добавить в список</button></div>';
+  if (S.unmatched && S.unmatched.length) {
+    h += '<div class="card" style="border-color:rgba(255,190,80,.45)">' +
+         '<h2>Без рецепта</h2>' +
+         '<div class="mini" style="margin:0">Для этих блюд ингредиенты не добавлены:<br>' +
+         esc(S.unmatched.join(", ")) + '</div>' +
+         (S.me.admin ? '<div class="admin-note">Задай в чате: /recipe Блюдо | Картофель:200:г | Масло:10:г</div>' : '') +
+         '</div>';
   }
+
+  if (S.me.admin && S.shop_hidden > 0) {
+    h += '<div class="card"><h2>Скрыто из списка: ' + S.shop_hidden + '</h2>' +
+         '<div class="mini" style="margin:0 0 8px">Эти позиции ты удалил вручную, ' +
+         'пересчёт их не возвращает.</div>' +
+         '<button class="btn small ghost" data-act="shop_unhide">↩️ Вернуть всё</button></div>';
+  }
+
+  if (S.me.admin) {
+    h += '<div class="card"><h2>На сколько человек считаем</h2>' +
+         '<div style="display:flex;gap:8px;align-items:center">' +
+         '<input id="p-people" type="number" inputmode="numeric" value="' + S.people + '" style="margin:0">' +
+         '<button class="btn small" id="p-save" style="width:auto;white-space:nowrap;padding:11px 14px">Пересчитать</button>' +
+         '</div>' +
+         '<div class="admin-note">Граммовки пересчитаются из утверждённых блюд. ' +
+         'Ручные позиции и правки останутся как есть.</div></div>';
+
+    h += '<div class="card"><h2>Добавить вручную</h2>' +
+         '<input id="s-name" type="text" placeholder="Мангал, Уголь, Мясо">' +
+         '<input id="s-qty" type="text" placeholder="Кол-во (необязательно), напр. 5 кг">' +
+         '<button class="btn small" id="s-add">Добавить</button></div>';
+  }
+
   return h;
 }
 
@@ -402,8 +463,18 @@ function bind(){
   var a = document.getElementById("s-add");
   if (a) a.onclick = function(){
     var inp = document.getElementById("s-name");
+    var q = document.getElementById("s-qty");
     if (!inp.value.trim()) return;
-    act("shop_add", {name: inp.value});
+    var nm = inp.value.trim();
+    if (q && q.value.trim()) nm += " — " + q.value.trim();
+    act("shop_add", {name: nm});
+  };
+
+  var pp = document.getElementById("p-save");
+  if (pp) pp.onclick = function(){
+    var v = document.getElementById("p-people").value;
+    if (!v) return;
+    act("people", {value: v});
   };
 }
 
@@ -433,6 +504,29 @@ document.getElementById("view").addEventListener("click", function(e){
     act("shop_toggle", {id: +el.getAttribute("data-id")});
   } else if (a === "role") {
     act("role", {id: +el.getAttribute("data-id")});
+  } else if (a === "shop_edit_open") {
+    EDIT = +el.getAttribute("data-id");
+    paint();
+  } else if (a === "shop_edit_cancel") {
+    EDIT = null;
+    paint();
+  } else if (a === "shop_edit_save") {
+    var id = +el.getAttribute("data-id");
+    var nm = document.getElementById("e-name").value;
+    var qy = document.getElementById("e-qty").value;
+    EDIT = null;
+    act("shop_edit", {id: id, name: nm, qty: qy});
+  } else if (a === "shop_unhide") {
+    act("shop_unhide", {});
+  } else if (a === "shop_rm") {
+    var rid = +el.getAttribute("data-id");
+    if (tg && tg.showConfirm) {
+      tg.showConfirm("Удалить позицию из списка?", function(ok){
+        if (ok) act("shop_remove", {id: rid});
+      });
+    } else if (confirm("Удалить позицию?")) {
+      act("shop_remove", {id: rid});
+    }
   } else if (a === "finalize") {
     act(S && S.finalized ? "unfinalize" : "finalize", {});
   }

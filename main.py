@@ -37,6 +37,7 @@ from telegram.ext import (
 )
 
 from webapp import HTML_PAGE
+from recipes import find_recipe, fmt_amount, parse_custom_recipe, norm as rnorm
 
 logging.basicConfig(format="%(asctime)s  %(levelname)-8s  %(message)s", level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -68,7 +69,8 @@ def default_state() -> dict:
     return {
         "_id": 1,
         "finalized": False,
-        "config": {"webapp_url": ""},
+        "config": {"webapp_url": "", "people": 0, "unmatched": [], "shop_hidden": []},
+        "recipes": {},
         "dishes": [],
         "polls": [],
         "menu": [],
@@ -286,6 +288,72 @@ def role_kb(d: dict) -> InlineKeyboardMarkup:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+#  АВТОЗАКУПКИ ПО РЕЦЕПТАМ
+# ══════════════════════════════════════════════════════════════════════════════
+
+def people_count(d: dict) -> int:
+    """Сколько человек считаем для граммовок."""
+    cfg = d.get("config", {}).get("people") or 0
+    if cfg:
+        return int(cfg)
+    if d["money"].get("people"):
+        return int(d["money"]["people"])
+    return max(1, len(d["members"]))
+
+
+def recalc_shop(d: dict) -> dict:
+    """
+    Пересобирает автоматические позиции закупок из утверждённых блюд.
+    Ручные позиции не трогает. Возвращает отчёт.
+    """
+    people = people_count(d)
+    manual = [x for x in d["shop"] if not x.get("auto")]
+    manual_names = {rnorm(x["name"]) for x in manual}
+    hidden = {rnorm(x) for x in (d.get("config", {}).get("shop_hidden") or [])}
+    old_auto = {rnorm(x["name"]): x for x in d["shop"] if x.get("auto")}
+
+    agg = {}
+    matched, unmatched = [], []
+
+    for dish in d["dishes"]:
+        if not dish.get("approved"):
+            continue
+        items, source = find_recipe(d.get("recipes") or {}, dish["name"])
+        if not items:
+            unmatched.append(dish["name"])
+            continue
+        matched.append(f"{dish['name']} → {source}")
+        for it in items:
+            key = (rnorm(it["name"]), it["unit"])
+            e = agg.setdefault(key, {
+                "name": it["name"], "unit": it["unit"], "amount": 0.0, "src": set(),
+            })
+            e["amount"] += float(it["amount"]) * people
+            e["src"].add(dish["name"])
+
+    autos = []
+    for key, e in agg.items():
+        if key[0] in manual_names or key[0] in hidden:
+            continue
+        prev = old_auto.get(key[0])
+        autos.append({
+            "id": next_id(d),
+            "name": e["name"],
+            "qty": fmt_amount(e["amount"], e["unit"]),
+            "taken": bool(prev and prev.get("taken")),
+            "by": prev.get("by") if prev else None,
+            "auto": True,
+            "src": ", ".join(sorted(e["src"])),
+        })
+
+    autos.sort(key=lambda x: x["name"].lower())
+    d["shop"] = manual + autos
+    d.setdefault("config", {})["unmatched"] = unmatched
+    d["config"]["people"] = people
+    return {"people": people, "matched": matched, "unmatched": unmatched, "auto": len(autos)}
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 #  СОСТОЯНИЕ ДЛЯ MINI APP
 # ══════════════════════════════════════════════════════════════════════════════
 
@@ -323,8 +391,11 @@ def build_state(d: dict, uid: int) -> dict:
         shop.append({
             "id": s["id"],
             "name": s["name"],
+            "qty": s.get("qty", ""),
             "taken": s["taken"],
             "by": label(d, s["by"]) if s.get("by") else "",
+            "auto": bool(s.get("auto")),
+            "src": s.get("src", ""),
         })
 
     roles = []
@@ -360,6 +431,10 @@ def build_state(d: dict, uid: int) -> dict:
             "remind_time": m.get("remind_time", ""),
         },
         "members_count": len(d["members"]),
+        "people": people_count(d),
+        "unmatched": d.get("config", {}).get("unmatched", []),
+        "recipes": sorted((d.get("recipes") or {}).keys()),
+        "shop_hidden": len(d.get("config", {}).get("shop_hidden") or []),
     }
 
 
@@ -417,6 +492,7 @@ def apply_action(d: dict, uid: int, action: str, p: dict):
             dish["approved"] = False
             if dish["name"] in d["menu"]:
                 d["menu"].remove(dish["name"])
+        recalc_shop(d)
         return True, None
 
     if action == "finalize":
@@ -490,10 +566,13 @@ def apply_action(d: dict, uid: int, action: str, p: dict):
         names = [x.strip() for x in raw.replace("\n", ",").split(",") if x.strip()]
         if not names:
             return False, "Напиши, что купить"
+        hidden = d.setdefault("config", {}).setdefault("shop_hidden", [])
         for n in names:
             if any(s["name"].lower() == n.lower() for s in d["shop"]):
                 continue
-            d["shop"].append({"id": next_id(d), "name": n, "taken": False, "by": None})
+            hidden[:] = [h for h in hidden if rnorm(h) != rnorm(n)]
+            d["shop"].append({"id": next_id(d), "name": n, "qty": "", "taken": False,
+                              "by": None, "auto": False, "src": ""})
         return True, None
 
     if action == "role":
@@ -507,6 +586,77 @@ def apply_action(d: dict, uid: int, action: str, p: dict):
             role["uid"] = None
         else:
             return False, f"Уже занято: {label(d, cur)}"
+        return True, None
+
+    if action == "shop_edit":
+        if not is_admin(uid):
+            return False, "Только админ может править список"
+        item = next((s for s in d["shop"] if s["id"] == p.get("id")), None)
+        if not item:
+            return False, "Пункт не найден"
+        name = str(p.get("name", "")).strip()
+        qty = str(p.get("qty", "")).strip()
+        if name:
+            item["name"] = name
+        item["qty"] = qty
+        if item.get("auto"):
+            # правка авто-позиции делает её ручной, чтобы пересчёт её не стёр
+            item["auto"] = False
+            item["src"] = ""
+        return True, None
+
+    if action == "shop_remove":
+        if not is_admin(uid):
+            return False, "Только админ может удалять из списка"
+        item = next((s for s in d["shop"] if s["id"] == p.get("id")), None)
+        if not item:
+            return False, "Пункт не найден"
+        if item.get("auto"):
+            hidden = d.setdefault("config", {}).setdefault("shop_hidden", [])
+            n = rnorm(item["name"])
+            if n not in {rnorm(x) for x in hidden}:
+                hidden.append(item["name"])
+        d["shop"] = [s for s in d["shop"] if s["id"] != p.get("id")]
+        return True, None
+
+    if action == "shop_unhide":
+        if not is_admin(uid):
+            return False, "Только админ"
+        d.setdefault("config", {})["shop_hidden"] = []
+        recalc_shop(d)
+        return True, None
+
+    if action == "recalc":
+        if not is_admin(uid):
+            return False, "Пересчитывать может только админ"
+        recalc_shop(d)
+        return True, None
+
+    if action == "people":
+        if not is_admin(uid):
+            return False, "Число человек меняет только админ"
+        try:
+            n = int(float(str(p.get("value", "")).replace(",", ".")))
+        except ValueError:
+            return False, "Нужно целое число человек"
+        if not 1 <= n <= 200:
+            return False, "Число человек от 1 до 200"
+        d.setdefault("config", {})["people"] = n
+        recalc_shop(d)
+        return True, None
+
+    if action == "recipe_set":
+        if not is_admin(uid):
+            return False, "Только админ"
+        dish_name = str(p.get("dish", "")).strip()
+        raw = str(p.get("items", "")).strip()
+        if not dish_name or not raw:
+            return False, "Нужно название блюда и ингредиенты"
+        items = parse_custom_recipe(raw)
+        if not items:
+            return False, "Не разобрал ингредиенты. Пример: Картофель:200:г | Масло:10:г"
+        d.setdefault("recipes", {})[dish_name] = items
+        recalc_shop(d)
         return True, None
 
     return False, "Неизвестное действие"
@@ -650,9 +800,14 @@ HELP = """🎄 ЧТО УМЕЕТ БОТ
 /auto 20:00 — ежедневное напоминание
 /auto off — выключить
 
-🛒 ЧЕКЛИСТ
-/buy Мангал, Уголь, Мясо
-/shop — список с галочками
+🛒 ЗАКУПКИ
+Утвердил блюдо (/approve) — продукты и граммовки добавились сами
+/shop — список с галочками и весами
+/people 8 — на сколько человек считать
+/recalc — пересчитать заново
+/recipe Блюдо | Ингредиент:200:г | Яйца:1:шт — свой рецепт
+/buy Мангал, Уголь — добавить вручную
+/restore — вернуть удалённые авто-позиции
 /shopclear — убрать отмеченное
 
 🧹 РОЛИ
@@ -1233,20 +1388,32 @@ async def cmd_buy(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("🛒 Добавлено. Смотреть: /shop")
 
 
+def shop_line(s: dict, d: dict) -> str:
+    qty = f" — {s['qty']}" if s.get("qty") else ""
+    line = f"{s['name']}{qty}"
+    if s.get("taken"):
+        who = label(d, s["by"]) if s.get("by") else ""
+        return f"  ✅ {line}" + (f" ({who})" if who else "")
+    return f"  ⬜ {line}"
+
+
 def shop_text(d: dict) -> str:
     if not d["shop"]:
-        return "🛒 Список пуст.\n\nДобавь: /buy Мангал, Уголь, Мясо"
-    done = [s for s in d["shop"] if s["taken"]]
-    left = [s for s in d["shop"] if not s["taken"]]
-    lines = [f"🛒 СПИСОК ЗАКУПОК  ({len(done)}/{len(d['shop'])} готово)", ""]
+        return "🛒 Список пуст.\n\nУтверди блюда (/approve) — продукты добавятся сами,\nили добавь вручную: /buy Мангал, Уголь"
+
+    done = [x for x in d["shop"] if x["taken"]]
+    left = [x for x in d["shop"] if not x["taken"]]
+    lines = [f"🛒 ЗАКУПКИ  ({len(done)}/{len(d['shop'])} готово · на {people_count(d)} чел.)", ""]
     if left:
         lines.append("КУПИТЬ:")
-        lines += [f"  ⬜ {s['name']}" for s in left]
+        lines += [shop_line(x, d) for x in left]
     if done:
-        lines += ["", "УЖЕ ВЗЯЛИ:"]
-        for s in done:
-            who = label(d, s["by"]) if s.get("by") else ""
-            lines.append(f"  ✅ {s['name']}" + (f" — {who}" if who else ""))
+        lines += ["", "УЖЕ ВЗЯЛИ:"] + [shop_line(x, d) for x in done]
+
+    unmatched = d.get("config", {}).get("unmatched") or []
+    if unmatched:
+        lines += ["", "⚠️ Не знаю рецепт: " + ", ".join(unmatched),
+                  "Задай вручную: /recipe Блюдо | Ингредиент:200:г | Ингредиент:1:шт"]
     return "\n".join(lines)
 
 
@@ -1259,6 +1426,140 @@ async def cmd_shop(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         return
     save(d)
     await update.message.reply_text(shop_text(d), reply_markup=shop_kb(d))
+
+
+async def cmd_people(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    d = load()
+    remember(d, update.effective_user)
+
+    if not is_admin(update.effective_user.id):
+        save(d)
+        await update.message.reply_text(
+            f"Сейчас граммовки считаются на {people_count(d)} чел. "
+            "Менять может только админ.")
+        return
+
+    raw = " ".join(ctx.args).strip()
+    if not raw:
+        save(d)
+        await update.message.reply_text(
+            f"Считаю на {people_count(d)} чел.\n\n"
+            "Изменить: /people 8\nПосле смены закупки пересчитаются автоматически.")
+        return
+
+    ok, err = apply_action(d, update.effective_user.id, "people", {"value": raw})
+    save(d)
+    if not ok:
+        await update.message.reply_text(err)
+        return
+
+    await update.message.reply_text(
+        f"👥 Пересчитал на {people_count(d)} чел.\n\n" + shop_text(d),
+        reply_markup=shop_kb(d) if d["shop"] else None)
+
+
+async def cmd_recalc(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
+    d = load()
+    remember(d, update.effective_user)
+
+    if not is_admin(update.effective_user.id):
+        save(d)
+        await update.message.reply_text("Пересчитывать может только админ.")
+        return
+
+    report = recalc_shop(d)
+    save(d)
+
+    lines = [f"🔄 Пересчёт на {report['people']} чел.", ""]
+    if report["matched"]:
+        lines.append("Учтено блюд:")
+        lines += [f"  • {x}" for x in report["matched"]]
+    if report["unmatched"]:
+        lines += ["", "Без рецепта (добавь вручную через /recipe):"]
+        lines += [f"  • {x}" for x in report["unmatched"]]
+    if not report["matched"] and not report["unmatched"]:
+        lines.append("Нет утверждённых блюд — нечего считать.")
+
+    lines += ["", shop_text(d)]
+    await update.message.reply_text("\n".join(lines),
+                                    reply_markup=shop_kb(d) if d["shop"] else None)
+
+
+async def cmd_restore(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
+    d = load()
+    remember(d, update.effective_user)
+
+    if not is_admin(update.effective_user.id):
+        save(d)
+        await update.message.reply_text("Только админ может вернуть позиции.")
+        return
+
+    hidden = d.setdefault("config", {}).get("shop_hidden") or []
+    if not hidden:
+        save(d)
+        await update.message.reply_text("Скрытых позиций нет — всё на месте. /shop")
+        return
+
+    names = ", ".join(hidden)
+    d["config"]["shop_hidden"] = []
+    recalc_shop(d)
+    save(d)
+    await update.message.reply_text(
+        f"↩️ Вернул в список: {names}\n\n" + shop_text(d),
+        reply_markup=shop_kb(d) if d["shop"] else None)
+
+
+async def cmd_recipe(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    d = load()
+    remember(d, update.effective_user)
+    raw = " ".join(ctx.args).strip()
+
+    if not raw:
+        save(d)
+        custom = sorted((d.get("recipes") or {}).keys())
+        text = (
+            "📖 РЕЦЕПТЫ\n\n"
+            "Бот сам знает 25 новогодних блюд: оливье, шуба, винегрет, "
+            "мясо по-французски, шашлык, курица, утка, пюре, плов, грибы, "
+            "холодец, шарлотка, блины, бутерброды с икрой, нарезки, мандарины и др.\n\n"
+            "Свой рецепт (граммовки НА 1 ЧЕЛОВЕКА):\n"
+            "/recipe Панкейки | Мука:60:г | Молоко:100:мл | Яйца:1:шт\n\n"
+        )
+        if custom:
+            text += "Твои рецепты: " + ", ".join(custom)
+        else:
+            text += "Своих рецептов пока нет."
+        await update.message.reply_text(text)
+        return
+
+    if not is_admin(update.effective_user.id):
+        save(d)
+        await update.message.reply_text("Рецепты задаёт только админ.")
+        return
+
+    parts = raw.split("|", 1)
+    if len(parts) < 2:
+        save(d)
+        await update.message.reply_text(
+            "Формат: /recipe Блюдо | Ингредиент:200:г | Ингредиент:1:шт")
+        return
+
+    dish_name = parts[0].strip()
+    items_raw = parts[1]
+
+    ok, err = apply_action(d, update.effective_user.id, "recipe_set",
+                           {"dish": dish_name, "items": items_raw})
+    save(d)
+    if not ok:
+        await update.message.reply_text(err)
+        return
+
+    items = parse_custom_recipe(items_raw)
+    body = "\n".join(f"  • {i['name']} — {fmt_amount(i['amount'], i['unit'])}"
+                      for i in items)
+    await update.message.reply_text(
+        f"✅ Рецепт «{dish_name}» сохранён (на 1 чел.):\n{body}\n\n"
+        f"На {people_count(d)} чел. пересчитано. Список: /shop")
 
 
 async def cmd_shopclear(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
@@ -1508,6 +1809,10 @@ def register_handlers(app: Application) -> None:
         ("buy", cmd_buy),
         ("shop", cmd_shop),
         ("shopclear", cmd_shopclear),
+        ("people", cmd_people),
+        ("recalc", cmd_recalc),
+        ("recipe", cmd_recipe),
+        ("restore", cmd_restore),
         ("roles", cmd_roles),
         ("reset", cmd_reset),
     ]
