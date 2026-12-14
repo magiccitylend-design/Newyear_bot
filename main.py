@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-🎄 Новогоднее меню — Telegram бот
+Новогоднее меню — Telegram бот
 Согласуй стол с друзьями без споров!
 """
 
@@ -29,16 +29,15 @@ DATA_FILE = os.path.join(DATA_DIR, "menu_data.json")
 # ─── Хранилище ────────────────────────────────────────────────────────────────
 
 def load() -> dict:
-    print(f"📁 Данные: {DATA_FILE}")
     if os.path.exists(DATA_FILE):
         with open(DATA_FILE, encoding="utf-8") as f:
             return json.load(f)
     return {
-        "dishes": [],   # предложения блюд
-        "polls": [],    # опросы «вариант A или B»
-        "menu": [],     # утверждённые блюда
+        "dishes": [],
+        "polls": [],
+        "menu": [],
         "finalized": False,
-        "_id": 1,       # счётчик ID
+        "_id": 1,
     }
 
 
@@ -66,23 +65,23 @@ def next_id(d: dict) -> int:
 
 async def cmd_start(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
     text = (
-        "🎄 *Привет! Помогу согласовать новогодний стол с кентами.*\n\n"
-        "*Как это работает:*\n"
-        "1\\. Каждый предлагает блюда через /suggest\n"
-        "2\\. Голосуете 👍/👎 в /list\n"
-        "3\\. Создаёте опросы через /poll \\(пюре или отварная?\\)\n"
-        "4\\. Утверждаете финальный список через /approve\n"
-        "5\\. Финализируете меню через /finalize\n\n"
-        "*Команды:*\n"
-        "➕ `/suggest Салат Оливье` — предложить блюдо\n"
-        "📋 `/list` — все предложения \\+ кнопки голосования\n"
-        "🗳 `/poll Картошка \\| Пюре \\| Отварная` — опрос вариантов\n"
-        "✅ `/approve` — утвердить блюда в меню\n"
-        "📄 `/menu` — финальное меню\n"
-        "🏁 `/finalize` — закрыть приём предложений\n"
-        "🗑 `/reset` — начать заново"
+        "🎄 Привет! Помогу согласовать новогодний стол с кентами.\n\n"
+        "Как это работает:\n"
+        "1. Каждый предлагает блюда через /suggest\n"
+        "2. Голосуете 👍/👎 в /list\n"
+        "3. Создаёте опросы через /poll (пюре или отварная?)\n"
+        "4. Утверждаете блюда через /approve\n"
+        "5. Закрываете меню через /finalize\n\n"
+        "Команды:\n"
+        "➕ /suggest Салат Оливье — предложить блюдо\n"
+        "📋 /list — все предложения и кнопки голосования\n"
+        "🗳 /poll Картошка | Пюре | Отварная — опрос вариантов\n"
+        "✅ /approve — утвердить блюда в меню\n"
+        "📄 /menu — текущее меню\n"
+        "🏁 /finalize — закрыть приём предложений\n"
+        "🗑 /reset — начать заново"
     )
-    await update.message.reply_text(text, parse_mode="MarkdownV2")
+    await update.message.reply_text(text)
 
 
 # ─── /suggest ─────────────────────────────────────────────────────────────────
@@ -90,18 +89,18 @@ async def cmd_start(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
 async def cmd_suggest(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     d = load()
     if d["finalized"]:
-        await update.message.reply_text("🏁 Меню уже финализировано, новые предложения не принимаются.")
+        await update.message.reply_text(
+            "🏁 Меню уже финализировано, новые предложения не принимаются."
+        )
         return
 
     name = " ".join(ctx.args).strip()
     if not name:
         await update.message.reply_text(
-            "Укажи название блюда:\n`/suggest Салат Оливье`",
-            parse_mode="Markdown",
+            "Укажи название блюда:\n/suggest Салат Оливье"
         )
         return
 
-    # Проверка дублей (без учёта регистра)
     if any(x["name"].lower() == name.lower() for x in d["dishes"]):
         await update.message.reply_text(f"«{name}» уже есть в списке!")
         return
@@ -119,44 +118,45 @@ async def cmd_suggest(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     save(d)
 
     await update.message.reply_text(
-        f"✅ Добавлено: *{name}*\n"
-        f"Используй /list чтобы посмотреть все предложения и проголосовать.",
-        parse_mode="Markdown",
+        f"✅ Добавлено: {name}\n"
+        f"Используй /list чтобы посмотреть все предложения и проголосовать."
     )
 
 
 # ─── /list ────────────────────────────────────────────────────────────────────
+
+def dish_text(dish: dict, finalized: bool) -> str:
+    status = "✅" if dish["approved"] else "🔲"
+    return (
+        f"{status} {dish['name']}\n"
+        f"👍 {len(dish['up'])}   👎 {len(dish['down'])}\n"
+        f"предложил: {dish['author']}"
+    )
+
+
+def vote_keyboard(dish: dict) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton(f"👍  {len(dish['up'])}", callback_data=f"up_{dish['id']}"),
+        InlineKeyboardButton(f"👎  {len(dish['down'])}", callback_data=f"dn_{dish['id']}"),
+    ]])
+
 
 async def cmd_list(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
     d = load()
 
     if not d["dishes"]:
         await update.message.reply_text(
-            "Пока нет предложений.\n\nДобавь первым: `/suggest Оливье`",
-            parse_mode="Markdown",
+            "Пока нет предложений.\n\nДобавь первым: /suggest Оливье"
         )
         return
 
-    await update.message.reply_text(
-        f"📋 *Предложения* ({len(d['dishes'])} блюд):",
-        parse_mode="Markdown",
-    )
+    await update.message.reply_text(f"📋 Предложения ({len(d['dishes'])} блюд):")
 
     for dish in d["dishes"]:
-        status = "✅" if dish["approved"] else "🔲"
-        text = (
-            f"{status} *{dish['name']}*\n"
-            f"👍 {len(dish['up'])}  👎 {len(dish['down'])}\n"
-            f"_предложил: {dish['author']}_"
+        markup = None if d["finalized"] else vote_keyboard(dish)
+        await update.message.reply_text(
+            dish_text(dish, d["finalized"]), reply_markup=markup
         )
-        if d["finalized"]:
-            markup = None
-        else:
-            markup = InlineKeyboardMarkup([[
-                InlineKeyboardButton(f"👍  {len(dish['up'])}", callback_data=f"up_{dish['id']}"),
-                InlineKeyboardButton(f"👎  {len(dish['down'])}", callback_data=f"dn_{dish['id']}"),
-            ]])
-        await update.message.reply_text(text, parse_mode="Markdown", reply_markup=markup)
 
 
 # ─── Callback: 👍 / 👎 ────────────────────────────────────────────────────────
@@ -180,12 +180,12 @@ async def cb_vote(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
     if action == "up":
         if uid in dish["up"]:
-            dish["up"].remove(uid)          # повторный клик — снять голос
+            dish["up"].remove(uid)
         else:
             dish["up"].append(uid)
             if uid in dish["down"]:
                 dish["down"].remove(uid)
-    else:  # dn
+    else:
         if uid in dish["down"]:
             dish["down"].remove(uid)
         else:
@@ -194,18 +194,7 @@ async def cb_vote(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
                 dish["up"].remove(uid)
 
     save(d)
-
-    status = "✅" if dish["approved"] else "🔲"
-    text = (
-        f"{status} *{dish['name']}*\n"
-        f"👍 {len(dish['up'])}  👎 {len(dish['down'])}\n"
-        f"_предложил: {dish['author']}_"
-    )
-    markup = InlineKeyboardMarkup([[
-        InlineKeyboardButton(f"👍  {len(dish['up'])}", callback_data=f"up_{dish['id']}"),
-        InlineKeyboardButton(f"👎  {len(dish['down'])}", callback_data=f"dn_{dish['id']}"),
-    ]])
-    await query.edit_message_text(text, parse_mode="Markdown", reply_markup=markup)
+    await query.edit_message_text(dish_text(dish, False), reply_markup=vote_keyboard(dish))
 
 
 # ─── /poll ────────────────────────────────────────────────────────────────────
@@ -221,9 +210,8 @@ async def cmd_poll(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
     if len(parts) < 3:
         await update.message.reply_text(
-            "Формат: `/poll Вопрос | Вариант 1 | Вариант 2 | ...`\n\n"
-            "Пример:\n`/poll Картошка | Пюре | Отварная | Запечённая`",
-            parse_mode="Markdown",
+            "Формат: /poll Вопрос | Вариант 1 | Вариант 2 | ...\n\n"
+            "Пример:\n/poll Картошка | Пюре | Отварная | Запечённая"
         )
         return
 
@@ -245,13 +233,11 @@ async def cmd_poll(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         for i, opt in enumerate(options)
     ]
     text = (
-        f"🗳 *{question}*\n"
-        f"_опрос от {mention(update.effective_user)}_\n\n"
+        f"🗳 {question}\n"
+        f"опрос от {mention(update.effective_user)}\n\n"
         "Нажми на вариант, чтобы проголосовать:"
     )
-    await update.message.reply_text(
-        text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard)
-    )
+    await update.message.reply_text(text, reply_markup=InlineKeyboardMarkup(keyboard))
 
 
 # ─── Callback: опрос ──────────────────────────────────────────────────────────
@@ -260,7 +246,7 @@ async def cb_poll(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     await query.answer()
 
-    parts = query.data.split("_")          # ["poll", poll_id, opt_idx]
+    parts = query.data.split("_")
     poll_id = int(parts[1])
     opt_idx = int(parts[2])
     uid = query.from_user.id
@@ -280,35 +266,28 @@ async def cb_poll(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
     chosen = options[opt_idx]
 
-    # Убираем предыдущий голос
     for opt in options:
         if uid in poll_obj["options"][opt]:
             poll_obj["options"][opt].remove(uid)
 
-    # Ставим новый
     poll_obj["options"][chosen].append(uid)
     save(d)
 
-    # Пересобираем кнопки с числами
     keyboard = []
     for i, opt in enumerate(options):
         cnt = len(poll_obj["options"][opt])
         mark = "✅ " if uid in poll_obj["options"][opt] else ""
         keyboard.append([
-            InlineKeyboardButton(
-                f"{mark}{opt}  ({cnt})", callback_data=f"poll_{poll_id}_{i}"
-            )
+            InlineKeyboardButton(f"{mark}{opt}  ({cnt})", callback_data=f"poll_{poll_id}_{i}")
         ])
 
     total = sum(len(v) for v in poll_obj["options"].values())
     text = (
-        f"🗳 *{poll_obj['question']}*\n"
-        f"_опрос от {poll_obj['author']}  •  голосов: {total}_\n\n"
+        f"🗳 {poll_obj['question']}\n"
+        f"опрос от {poll_obj['author']}  •  голосов: {total}\n\n"
         "Нажми на вариант, чтобы проголосовать:"
     )
-    await query.edit_message_text(
-        text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard)
-    )
+    await query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(keyboard))
 
 
 # ─── /approve ─────────────────────────────────────────────────────────────────
@@ -319,30 +298,25 @@ async def cmd_approve(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
     if not pending:
         await update.message.reply_text(
-            "Все блюда уже утверждены или список пуст.\n"
-            "Текущее меню: /menu"
+            "Все блюда уже утверждены или список пуст.\nТекущее меню: /menu"
         )
         return
 
-    await update.message.reply_text(
-        f"✅ *Утверждение блюд* ({len(pending)} ожидают):",
-        parse_mode="Markdown",
-    )
+    await update.message.reply_text(f"✅ Утверждение блюд ({len(pending)} ожидают):")
 
     for dish in pending:
         score = len(dish["up"]) - len(dish["down"])
         sign = "+" if score >= 0 else ""
         text = (
-            f"🔲 *{dish['name']}*\n"
-            f"👍 {len(dish['up'])}  👎 {len(dish['down'])}  "
-            f"_(рейтинг: {sign}{score})_\n"
-            f"_предложил: {dish['author']}_"
+            f"🔲 {dish['name']}\n"
+            f"👍 {len(dish['up'])}   👎 {len(dish['down'])}   (рейтинг: {sign}{score})\n"
+            f"предложил: {dish['author']}"
         )
         markup = InlineKeyboardMarkup([[
             InlineKeyboardButton("✅ В меню", callback_data=f"appr_{dish['id']}"),
             InlineKeyboardButton("❌ Отклонить", callback_data=f"rjct_{dish['id']}"),
         ]])
-        await update.message.reply_text(text, parse_mode="Markdown", reply_markup=markup)
+        await update.message.reply_text(text, reply_markup=markup)
 
 
 # ─── Callback: утверждение/отклонение ────────────────────────────────────────
@@ -364,17 +338,13 @@ async def cb_approve(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
         if dish["name"] not in d["menu"]:
             d["menu"].append(dish["name"])
         save(d)
-        await query.edit_message_text(
-            f"✅ *{dish['name']}* добавлено в меню!", parse_mode="Markdown"
-        )
-    else:  # rjct
+        await query.edit_message_text(f"✅ {dish['name']} — добавлено в меню!")
+    else:
         dish["approved"] = False
         if dish["name"] in d["menu"]:
             d["menu"].remove(dish["name"])
         save(d)
-        await query.edit_message_text(
-            f"❌ *{dish['name']}* отклонено.", parse_mode="Markdown"
-        )
+        await query.edit_message_text(f"❌ {dish['name']} — отклонено.")
 
 
 # ─── /menu ────────────────────────────────────────────────────────────────────
@@ -389,13 +359,12 @@ async def cmd_menu(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
         )
         return
 
-    header = "🏁 *ФИНАЛЬНОЕ МЕНЮ* 🥂" if d["finalized"] else "📋 *Текущее меню*"
+    header = "🏁 ФИНАЛЬНОЕ МЕНЮ 🥂" if d["finalized"] else "📋 Текущее меню"
     items = "\n".join(f"🎄  {item}" for item in d["menu"])
-    footer = f"\n_Итого: {len(d['menu'])} блюд_"
     hint = "" if d["finalized"] else "\n\nЧтобы закрыть меню: /finalize"
 
     await update.message.reply_text(
-        f"{header}\n\n{items}{footer}{hint}", parse_mode="Markdown"
+        f"{header}\n\n{items}\n\nИтого: {len(d['menu'])} блюд{hint}"
     )
 
 
@@ -413,11 +382,11 @@ async def cmd_finalize(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
     if d["menu"]:
         items = "\n".join(f"🎄  {item}" for item in d["menu"])
-        text = f"🏁 *Меню закрыто! С Новым годом!* 🥂🎆\n\n{items}\n\n_Вкусного вам стола!_"
+        text = f"🏁 Меню закрыто! С Новым годом! 🥂🎆\n\n{items}\n\nВкусного вам стола!"
     else:
         text = "🏁 Меню финализировано (список пустой — самое время добавить что-нибудь!)."
 
-    await update.message.reply_text(text, parse_mode="Markdown")
+    await update.message.reply_text(text)
 
 
 # ─── /reset ───────────────────────────────────────────────────────────────────
@@ -425,9 +394,13 @@ async def cmd_finalize(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
 async def cmd_reset(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if os.path.exists(DATA_FILE):
         os.remove(DATA_FILE)
-    await update.message.reply_text(
-        "🗑 Всё сброшено. Начинаем с чистого листа!\n\n/start"
-    )
+    await update.message.reply_text("🗑 Всё сброшено. Начинаем с чистого листа!\n\n/start")
+
+
+# ─── Ошибки ───────────────────────────────────────────────────────────────────
+
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    logger.error("Ошибка при обработке:", exc_info=context.error)
 
 
 # ─── Запуск ───────────────────────────────────────────────────────────────────
@@ -435,8 +408,9 @@ async def cmd_reset(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
 def main() -> None:
     if not TOKEN:
         print("❌  Нет токена! Задай переменную окружения: BOT_TOKEN=твой_токен")
-        print("    Пример: BOT_TOKEN=123456:ABC... python bot.py")
         return
+
+    print(f"📁 Данные: {DATA_FILE}")
 
     app = Application.builder().token(TOKEN).build()
 
@@ -449,9 +423,11 @@ def main() -> None:
     app.add_handler(CommandHandler("finalize", cmd_finalize))
     app.add_handler(CommandHandler("reset", cmd_reset))
 
-    app.add_handler(CallbackQueryHandler(cb_vote,    pattern=r"^(up|dn)_\d+$"))
-    app.add_handler(CallbackQueryHandler(cb_poll,    pattern=r"^poll_\d+_\d+$"))
+    app.add_handler(CallbackQueryHandler(cb_vote, pattern=r"^(up|dn)_\d+$"))
+    app.add_handler(CallbackQueryHandler(cb_poll, pattern=r"^poll_\d+_\d+$"))
     app.add_handler(CallbackQueryHandler(cb_approve, pattern=r"^(appr|rjct)_\d+$"))
+
+    app.add_error_handler(on_error)
 
     print("🤖  Бот запущен! Нажми Ctrl+C чтобы остановить.")
     app.run_polling(drop_pending_updates=True)
