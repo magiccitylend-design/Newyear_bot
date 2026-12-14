@@ -1552,6 +1552,30 @@ async def cmd_recipe(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "Продукты добавлены в закупки. Список: /shop")
 
 
+async def cmd_restore(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
+    d = load()
+    remember(d, update.effective_user)
+
+    if not is_admin(update.effective_user.id):
+        save(d)
+        await update.message.reply_text("Только админ может вернуть позиции.")
+        return
+
+    hidden = d.setdefault("config", {}).get("shop_hidden") or []
+    if not hidden:
+        save(d)
+        await update.message.reply_text("Скрытых позиций нет — всё на месте. /shop")
+        return
+
+    names = ", ".join(hidden)
+    d["config"]["shop_hidden"] = []
+    recalc_shop(d)
+    save(d)
+    await update.message.reply_text(
+        f"↩️ Вернул в список: {names}\n\n" + shop_text(d),
+        reply_markup=shop_kb(d) if d["shop"] else None)
+
+
 async def cmd_shopclear(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     d = load()
     remember(d, update.effective_user)
