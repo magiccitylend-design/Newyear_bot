@@ -488,8 +488,6 @@ def apply_action(d: dict, uid: int, action: str, p: dict):
         dish = next((x for x in d["dishes"] if x["id"] == p.get("dish_id")), None)
         if not dish:
             return False, "Блюдо не найдено"
-        if dish["approved"]:
-            return False, f"«{dish['name']}» уже в меню"
         up = [int(u) for u in dish["up"]]
         down = [int(u) for u in dish["down"]]
         if p.get("dir") == "up":
@@ -997,10 +995,10 @@ async def cmd_list(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     pending = [x for x in d["dishes"] if not x["approved"]]
 
     if approved:
-        lines = [f"✅ УТВЕРЖДЕНО ({len(approved)}):", ""]
+        await update.message.reply_text(f"✅ УТВЕРЖДЕНО ({len(approved)}):")
         for dish in approved:
-            lines.append(f"✅ {dish['name']} — 👍 {len(dish['up'])}")
-        await update.message.reply_text("\n".join(lines))
+            kb = None if d["finalized"] else vote_kb(dish)
+            await update.message.reply_text(dish_text(dish), reply_markup=kb)
 
     if not pending:
         if approved:

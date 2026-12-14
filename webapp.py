@@ -253,9 +253,14 @@ function viewMenu(){
       h += '<div class="row">' +
            '<div class="grow"><div class="name">✅ ' + esc(ad.name) + '</div>' +
            '<div class="sub">предложил: ' + esc(ad.author || "—") + '</div></div>' +
-           '<div class="votes-ro">' +
-           '<span class="vbadge">👍 ' + ad.up + '</span>' +
-           (ad.down ? '<span class="vbadge bad">👎 ' + ad.down + '</span>' : '') +
+           '<div class="vote">' +
+           (S.finalized
+             ? '<span class="vbadge">👍 ' + ad.up + '</span>' +
+               (ad.down ? '<span class="vbadge bad">👎 ' + ad.down + '</span>' : '')
+             : '<button class="' + (ad.my_up?"on":"") + '" data-act="vote" data-id="' + ad.id +
+               '" data-dir="up">👍 ' + ad.up + '</button>' +
+               '<button class="' + (ad.my_down?"on":"") + '" data-act="vote" data-id="' + ad.id +
+               '" data-dir="down">👎 ' + ad.down + '</button>') +
            '</div>' +
            (S.me.admin && !S.finalized
              ? '<button class="icon" title="Убрать из меню" data-act="approve" data-id="' +
