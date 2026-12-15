@@ -183,7 +183,11 @@ function api(path, body){
     headers:{"Content-Type":"application/json"},
     body: JSON.stringify(Object.assign({initData: INIT}, body || {}))
   }).then(function(r){
-    return r.json().catch(function(){ return {ok:false, error:"Сервер ответил пусто"}; });
+    return r.json().catch(function(){
+      return {ok:false, error:"Сервер ответил пусто (HTTP " + r.status + ")"};
+    });
+  }).catch(function(){
+    return {ok:false, error:"Нет связи с сервером"};
   });
 }
 

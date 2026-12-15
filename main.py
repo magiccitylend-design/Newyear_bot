@@ -37,7 +37,7 @@ from telegram.ext import (
 )
 
 from webapp import HTML_PAGE
-from recipes import find_recipe, parse_custom_recipe, norm as rnorm
+from recipes import clean_items, find_recipe, item_name, parse_custom_recipe, norm as rnorm
 
 logging.basicConfig(format="%(asctime)s  %(levelname)-8s  %(message)s", level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -107,10 +107,96 @@ def load() -> dict:
         data["money"].setdefault(k, v)
     data.setdefault("config", {}).setdefault("webapp_url", "")
 
-    # миграция закупок: у авто-позиций убираем старые граммовки
+    # ── миграция: приводим данные к аккуратному виду ──
+
+    # _id
+    try:
+        data["_id"] = int(data.get("_id", 1))
+    except (TypeError, ValueError):
+        data["_id"] = 1
+    if data["_id"] < 1:
+        data["_id"] = 1
+
+    # menu — всегда список строк
+    menu = data.get("menu")
+    if isinstance(menu, str):
+        menu = [menu] if menu.strip() else []
+    elif not isinstance(menu, list):
+        menu = []
+    data["menu"] = [str(x) for x in menu if str(x).strip()]
+
+    # recipes — {блюдо: [продукты]}, старый формат с граммовками схлопываем
+    recipes = data.get("recipes")
+    if isinstance(recipes, dict):
+        fixed = {}
+        for key, items in recipes.items():
+            cleaned = clean_items(items if isinstance(items, list) else [items])
+            if cleaned:
+                fixed[str(key)] = cleaned
+        data["recipes"] = fixed
+    else:
+        data["recipes"] = {}
+
+    # dishes
+    clean_dishes = []
+    for x in data.get("dishes", []):
+        if not isinstance(x, dict):
+            continue
+        nm = x.get("name")
+        if not isinstance(nm, str) or not nm.strip():
+            continue
+        x["name"] = nm.strip()
+        try:
+            x["id"] = int(x.get("id", 0))
+        except (TypeError, ValueError):
+            x["id"] = 0
+        for f in ("up", "down"):
+            vals = x.get(f)
+            vals = vals if isinstance(vals, list) else []
+            fixed_ids = []
+            for u in vals:
+                try:
+                    fixed_ids.append(int(u))
+                except (TypeError, ValueError):
+                    continue
+            x[f] = fixed_ids
+        x["approved"] = bool(x.get("approved"))
+        x["author"] = str(x.get("author") or "")
+        clean_dishes.append(x)
+    data["dishes"] = clean_dishes
+
+    # shop
+    clean_shop = []
     for item in data.get("shop", []):
-        if item.get("auto"):
-            item["qty"] = ""
+        if not isinstance(item, dict):
+            continue
+        nm = item.get("name")
+        if not isinstance(nm, str) or not nm.strip():
+            continue
+        item["name"] = nm.strip()
+        try:
+            item["id"] = int(item.get("id", 0))
+        except (TypeError, ValueError):
+            item["id"] = 0
+        item["auto"] = bool(item.get("auto"))
+        item["taken"] = bool(item.get("taken"))
+        item["qty"] = "" if item["auto"] else str(item.get("qty") or "")
+        item["src"] = str(item.get("src") or "")
+        clean_shop.append(item)
+    data["shop"] = clean_shop
+
+    # позиции без id получают новый
+    used = {x["id"] for x in clean_dishes} | {x["id"] for x in clean_shop}
+    for coll in (data["dishes"], data["shop"]):
+        for x in coll:
+            if x["id"] < 1 or (x["id"] in used and list(coll).count(x) > 1):
+                x["id"] = next_id(data)
+                used.add(x["id"])
+
+    # config
+    cfg = data.setdefault("config", {})
+    cfg["unmatched"] = [str(x) for x in (cfg.get("unmatched") or [])]
+    cfg["shop_hidden"] = [str(x) for x in (cfg.get("shop_hidden") or [])]
 
     # миграция ролей: старый формат {"uid": 123} -> {"users": [123]}
     for role in data.get("roles", []):
@@ -147,8 +233,13 @@ def save(d: dict) -> None:
 
 
 def next_id(d: dict) -> int:
-    nid = d["_id"]
-    d["_id"] += 1
+    try:
+        nid = int(d.get("_id", 1))
+    except (TypeError, ValueError):
+        nid = 1
+    if nid < 1:
+        nid = 1
+    d["_id"] = nid + 1
     return nid
 
 
@@ -327,10 +418,10 @@ def recalc_shop(d: dict) -> dict:
     Пересобирает автоматические позиции закупок из утверждённых блюд.
     Только названия продуктов — без граммовок. Ручные позиции не трогает.
     """
-    manual = [x for x in d["shop"] if not x.get("auto")]
+    manual = [x for x in d["shop"] if not x.get("auto") and x.get("name")]
     manual_names = {rnorm(x["name"]) for x in manual}
     hidden = {rnorm(x) for x in (d.get("config", {}).get("shop_hidden") or [])}
-    old_auto = {rnorm(x["name"]): x for x in d["shop"] if x.get("auto")}
+    old_auto = {rnorm(x["name"]): x for x in d["shop"] if x.get("auto") and x.get("name")}
 
     agg = {}
     matched, unmatched = [], []
@@ -343,7 +434,10 @@ def recalc_shop(d: dict) -> dict:
             unmatched.append(dish["name"])
             continue
         matched.append(f"{dish['name']} → {source}")
-        for name in items:
+        for raw_name in items:
+            name = item_name(raw_name)
+            if not name:
+                continue
             key = rnorm(name)
             e = agg.setdefault(key, {"name": name, "src": set()})
             e["src"].add(dish["name"])
@@ -363,7 +457,7 @@ def recalc_shop(d: dict) -> dict:
             "src": ", ".join(sorted(e["src"])),
         })
 
-    autos.sort(key=lambda x: x["name"].lower())
+    autos.sort(key=lambda x: str(x.get("name", "")).lower())
     d["shop"] = manual + autos
     d.setdefault("config", {})["unmatched"] = unmatched
     return {"matched": matched, "unmatched": unmatched, "auto": len(autos)}
@@ -760,10 +854,14 @@ async def handle_state(request: web.Request) -> web.Response:
         return err
     body, user = parsed
 
-    d = load()
-    remember(d, _as_user(user))
-    save(d)
-    return web.json_response({"ok": True, "state": build_state(d, int(user["id"]))})
+    try:
+        d = load()
+        remember(d, _as_user(user))
+        save(d)
+        return web.json_response({"ok": True, "state": build_state(d, int(user["id"]))})
+    except Exception as e:
+        logger.exception("Ошибка в /api/state")
+        return web.json_response({"ok": False, "error": f"Ошибка данных: {e}"}, status=200)
 
 
 async def handle_action(request: web.Request) -> web.Response:
@@ -773,13 +871,31 @@ async def handle_action(request: web.Request) -> web.Response:
     body, user = parsed
 
     uid = int(user["id"])
-    d = load()
-    remember(d, _as_user(user))
 
-    ok, error = apply_action(d, uid, str(body.get("action", "")), body.get("payload") or {})
-    save(d)
+    try:
+        d = load()
+        remember(d, _as_user(user))
 
-    return web.json_response({"ok": ok, "error": error, "state": build_state(d, uid)})
+        payload = body.get("payload") or {}
+        if not isinstance(payload, dict):
+            payload = {}
+
+        ok, error = apply_action(d, uid, str(body.get("action", "")), payload)
+        save(d)
+        state = build_state(d, uid)
+        return web.json_response({"ok": ok, "error": error, "state": state})
+
+    except Exception as e:
+        logger.exception("Ошибка в /api/action action=%r", body.get("action"))
+        # пытаемся отдать хотя бы состояние, чтобы панель не развалилась
+        state = None
+        try:
+            state = build_state(load(), uid)
+        except Exception:
+            pass
+        return web.json_response(
+            {"ok": False, "error": f"{type(e).__name__}: {e}", "state": state},
+            status=200)
 
 
 def build_web_app() -> web.Application:

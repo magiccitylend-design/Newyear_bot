@@ -152,14 +152,42 @@ RECIPE_BOOK = [
 ]
 
 
+def item_name(it) -> str:
+    """Достаёт название продукта из любого формата (строка / старый dict)."""
+    if isinstance(it, dict):
+        it = it.get("name") or it.get("product") or it.get("продукт") or ""
+    if not isinstance(it, str):
+        it = str(it)
+    it = it.split(":")[0].strip().strip(" ,;-")
+    return it
+
+
+def clean_items(items) -> list:
+    out = []
+    seen = set()
+    for it in items or []:
+        nm = item_name(it)
+        if not nm:
+            continue
+        key = norm(nm)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(nm)
+    return out
+
+
 def find_recipe(custom: dict, dish_name: str):
     """Возвращает (список продуктов, источник) или (None, None)."""
     n = norm(dish_name)
+    custom = custom if isinstance(custom, dict) else {}
 
-    for key, items in (custom or {}).items():
+    for key, items in custom.items():
         k = norm(key)
         if k and (k == n or k in n or n in k):
-            return list(items), "свой рецепт"
+            cleaned = clean_items(items)
+            if cleaned:
+                return cleaned, "свой рецепт"
 
     best = None
     for r in RECIPE_BOOK:
@@ -172,7 +200,7 @@ def find_recipe(custom: dict, dish_name: str):
             if best is None or score > best[0]:
                 best = (score, r["items"], r["name"])
     if best:
-        return list(best[1]), best[2]
+        return clean_items(best[1]), best[2]
     return None, None
 
 
