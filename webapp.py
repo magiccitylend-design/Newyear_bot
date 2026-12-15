@@ -245,6 +245,10 @@ button.icon:active{opacity:.6;background:rgba(255,255,255,.06)}
   display:inline-flex;align-items:center;justify-content:center;
 }
 button.btn.small{padding:9px;font-size:13.5px;margin-top:0}
+button.btn.inline{
+  width:auto;min-width:104px;margin:0;padding:8px 13px;font-size:13px;
+  flex:0 0 auto;box-shadow:none;
+}
 button.btn[disabled]{opacity:.45}
 .pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11.5px;font-weight:800;margin-left:6px}
 .pill.ok{background:rgba(65,209,126,.18);color:var(--ok)}
@@ -598,6 +602,12 @@ function viewCats(){
   return h;
 }
 
+function pn(x){ return (x && x.name) ? x.name : x; }
+function ps(x){
+  if (!x || !x.sum) return "";
+  return '<div class="vbadge' + (x.nd ? ' bad' : '') + '">' + x.sum + ' ₽' + (x.nd ? ' 🚫' : '') + '</div>';
+}
+
 function viewMoney(){
   if (!S) return '<div class="card"><div class="skel"></div><div class="skel"></div></div>';
   var m = S.money;
@@ -611,16 +621,21 @@ function viewMoney(){
     h += '<div class="card"><h2>Скидываемся</h2>' +
          '<div class="grid2">' +
          '<div class="tile"><div class="k">Всего</div><div class="v">' + m.total + ' ₽</div></div>' +
-         '<div class="tile"><div class="k">С каждого</div><div class="v">' + m.per + ' ₽</div></div>' +
          '<div class="tile"><div class="k">Человек</div><div class="v">' + m.people + '</div></div>' +
+         (m.split
+           ? '<div class="tile"><div class="k">Пьющие · ' + m.drinkers + '</div><div class="v">' + m.per_drink + ' ₽</div></div>' +
+             '<div class="tile"><div class="k">Не пьют · ' + m.nondrinkers + '</div><div class="v">' + m.per_nodrink + ' ₽</div></div>'
+           : '<div class="tile"><div class="k">С каждого</div><div class="v">' + m.per + ' ₽</div></div>') +
          '<div class="tile"><div class="k">Сдали</div><div class="v">' + m.paid.length + '/' + m.people + '</div></div>' +
          '</div>' +
+         (m.split ? '<div class="mini">Стол ' + m.food + ' ₽ — на всех · алкоголь ' + m.booze +
+                    ' ₽ — на ' + m.drinkers + ' чел.<br>Непьющий экономит ' + m.saved + ' ₽</div>' : '') +
          (m.deadline_note ? '<div class="mini">' + esc(m.deadline_note) + '</div>' : '') +
          '</div>';
 
     h += '<div class="card"><h2>Кто сдал</h2>';
     if (m.paid.length) {
-      for (var i=0;i<m.paid.length;i++) h += '<div class="row"><div class="grow"><div class="name">✅ ' + esc(m.paid[i]) + '</div></div></div>';
+      for (var i=0;i<m.paid.length;i++) h += '<div class="row"><div class="grow"><div class="name">✅ ' + esc(pn(m.paid[i])) + '</div></div>' + ps(m.paid[i]) + '</div>';
     } else {
       h += '<div class="mini" style="margin:0">Пока никто</div>';
     }
@@ -628,13 +643,33 @@ function viewMoney(){
 
     if (m.unpaid.length) {
       h += '<div class="card"><h2>Ещё не сдали (' + m.unpaid.length + ')</h2>';
-      for (var j=0;j<m.unpaid.length;j++) h += '<div class="row"><div class="grow"><div class="name">❌ ' + esc(m.unpaid[j]) + '</div></div></div>';
+      for (var j=0;j<m.unpaid.length;j++) h += '<div class="row"><div class="grow"><div class="name">❌ ' + esc(pn(m.unpaid[j])) + '</div></div>' + ps(m.unpaid[j]) + '</div>';
       h += '</div>';
     } else {
       h += '<div class="card"><h2>Ещё не сдали</h2><div class="mini" style="margin:0">Все сдали 🎉</div></div>';
     }
 
-    h += '<button class="btn" data-act="paid">' + (m.i_paid ? "↩️ Снять отметку" : "✅ Я скинул") + '</button>';
+    h += '<button class="btn" data-act="paid">' + (m.i_paid ? "↩️ Снять отметку" : "✅ Я скинул · " + m.my_sum + " ₽") + '</button>';
+
+    h += '<div class="card"><h2>Честный делёж</h2>' +
+         '<div class="mini" style="margin-top:0">Бюджет делим пополам: стол — на всех, алкоголь — только на пьющих. Непьющий платит примерно вдвое меньше.</div>' +
+         '<button class="btn small" data-act="nondrink" data-uid="' + S.me.id + '" style="margin-top:12px">' +
+           (m.i_nondrink ? '🍷 Я пью — снять отметку' : '🚫 Я не пью') + '</button>' +
+         (m.split_on && !m.nondrinkers ? '<div class="mini">Режим включён, но никто не отмечен — пока считаю по-старому.</div>' : '');
+    if (S.me.admin) {
+      h += '<button class="btn small" data-act="split_toggle">' +
+           (m.split_on ? '↩️ Выключить делёж' : '⚖️ Включить честный делёж') + '</button>';
+      if (m.member_list.length) {
+        h += '<div class="mini" style="margin-top:12px">Отметь, кто не пьёт:</div>';
+        for (var k=0;k<m.member_list.length;k++) {
+          var mb = m.member_list[k];
+          h += '<div class="row"><div class="grow"><div class="name">' + esc(mb.name) + '</div></div>' +
+               '<button class="btn inline' + (mb.nondrink ? '' : ' ghost') + '" data-act="nondrink" data-uid="' + mb.id + '">' +
+               (mb.nondrink ? '🚫 не пьёт' : '🍷 пьёт') + '</button></div>';
+        }
+      }
+    }
+    h += '</div>';
   }
 
   if (S.me.admin) {
@@ -836,6 +871,10 @@ document.getElementById("view").addEventListener("click", function(e){
     act("pref", {cat_id: +el.getAttribute("data-cat"), idx: +el.getAttribute("data-idx")});
   } else if (a === "paid") {
     act("paid", {});
+  } else if (a === "nondrink") {
+    act("nondrink", {user_id: +el.getAttribute("data-uid")});
+  } else if (a === "split_toggle") {
+    act("money_split", {});
   } else if (a === "shop") {
     act("shop_toggle", {id: +el.getAttribute("data-id")});
   } else if (a === "role_join") {

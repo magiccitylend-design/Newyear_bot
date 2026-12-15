@@ -86,6 +86,8 @@ def default_state() -> dict:
             "paid": [],
             "chat_id": None,
             "remind_time": "",
+            "split": False,      # честный делёж: алкоголь только с пьющих
+            "nondrink": [],      # кто не пьёт
         },
     }
 
@@ -314,6 +316,89 @@ def unpaid_ids(d: dict) -> list:
     return out
 
 
+def non_drink_ids(m: dict) -> list:
+    """Кто отмечен как непьющий — без дублей и мусора."""
+    out = []
+    for u in m.get("nondrink") or []:
+        try:
+            ui = int(u)
+        except (TypeError, ValueError):
+            continue
+        if ui not in out:
+            out.append(ui)
+    return out
+
+
+def money_rates(m: dict) -> dict:
+    """
+    Ставки на человека.
+
+    Логика «честного дележа»: бюджет делим пополам — стол и алкоголь.
+    Стол платят все, алкоголь только пьющие. Поэтому непьющий платит
+    примерно вдвое меньше, а сумма всё равно сходится к общей кассе.
+
+    Без дележа (или если непьющих нет) — обычная равная ставка.
+    """
+    total = int(m.get("total") or 0)
+    people = int(m.get("people") or 0)
+    per = int(m.get("per") or 0)
+
+    res = {"on": False, "drinkers": people, "nondrinkers": 0,
+           "per_drink": per, "per_nodrink": per,
+           "food": 0, "booze": 0, "saved": 0}
+    if total <= 0 or people <= 0:
+        return res
+
+    nd = min(len(non_drink_ids(m)), people)
+    res["nondrinkers"] = nd
+    res["drinkers"] = people - nd
+
+    # делить нечего: выключено, непьющих нет или пьющих вообще нет
+    if not m.get("split") or nd <= 0 or nd >= people:
+        return res
+
+    food = total // 2          # стол + посуда + бытовуха — на всех
+    booze = total - food       # алкоголь — только на пьющих
+    per_food = -(-food // people)
+    per_booze = -(-booze // (people - nd))
+
+    res.update({
+        "on": True,
+        "food": food,
+        "booze": booze,
+        "per_drink": per_food + per_booze,
+        "per_nodrink": per_food,
+        "saved": per_booze,
+    })
+    return res
+
+
+def amount_for(m: dict, uid) -> int:
+    """Сколько должен конкретный человек с учётом его статуса."""
+    r = money_rates(m)
+    try:
+        ui = int(uid)
+    except (TypeError, ValueError):
+        return r["per_drink"]
+    if r["on"] and ui in non_drink_ids(m):
+        return r["per_nodrink"]
+    return r["per_drink"]
+
+
+def members_list(d: dict, nd_ids: list) -> list:
+    out = []
+    for key, info in d["members"].items():
+        try:
+            ui = int(key)
+        except ValueError:
+            continue
+        out.append({"id": ui,
+                    "name": label(d, ui),
+                    "nondrink": ui in nd_ids})
+    out.sort(key=lambda x: x["name"].lower())
+    return out
+
+
 def parse_deadline(s: str):
     s = (s or "").strip()
     for fmt in ("%d.%m.%Y", "%d.%m.%y", "%Y-%m-%d"):
@@ -523,6 +608,8 @@ def build_state(d: dict, uid: int) -> dict:
     m = d["money"]
     paid = paid_ids(d)
     unpaid = unpaid_ids(d)
+    rates = money_rates(m)
+    nd_ids = non_drink_ids(m)
 
     return {
         "me": {"id": uid, "name": label(d, uid), "admin": is_admin(uid)},
@@ -538,10 +625,24 @@ def build_state(d: dict, uid: int) -> dict:
             "per": m["per"],
             "deadline": m["deadline"],
             "deadline_note": days_left(m["deadline"]),
-            "paid": [label(d, u) for u in paid],
-            "unpaid": [label(d, u) for u in unpaid],
+            "paid": [{"name": label(d, u), "sum": amount_for(m, u),
+                      "nd": u in nd_ids} for u in paid],
+            "unpaid": [{"name": label(d, u), "sum": amount_for(m, u),
+                        "nd": u in nd_ids} for u in unpaid],
             "i_paid": uid in paid,
             "remind_time": m.get("remind_time", ""),
+            "split": bool(rates["on"]),
+            "split_on": bool(m.get("split")),
+            "drinkers": rates["drinkers"],
+            "nondrinkers": rates["nondrinkers"],
+            "per_drink": rates["per_drink"],
+            "per_nodrink": rates["per_nodrink"],
+            "food": rates["food"],
+            "booze": rates["booze"],
+            "saved": rates["saved"],
+            "i_nondrink": uid in nd_ids,
+            "my_sum": amount_for(m, uid),
+            "member_list": members_list(d, nd_ids),
         },
         "members_count": len(d["members"]),
         "unmatched": d.get("config", {}).get("unmatched", []),
@@ -621,6 +722,38 @@ def apply_action(d: dict, uid: int, action: str, p: dict):
         if not is_admin(uid):
             return False, "Только админ"
         d["finalized"] = False
+        return True, None
+
+    if action == "money_split":
+        if not is_admin(uid):
+            return False, "Только админ"
+        m = d["money"]
+        if not m["total"]:
+            return False, "Сначала задайте сумму"
+        m["split"] = not bool(m.get("split"))
+        return True, None
+
+    if action == "nondrink":
+        m = d["money"]
+        raw = p.get("user_id")
+        try:
+            target = int(raw) if raw not in (None, "") else int(uid)
+        except (TypeError, ValueError):
+            target = int(uid)
+        if target != int(uid) and not is_admin(uid):
+            return False, "Отмечать других может только админ"
+
+        ids = non_drink_ids(m)
+        if target in ids:
+            ids.remove(target)
+        else:
+            ids.append(target)
+
+        people = int(m.get("people") or 0)
+        if people and len(ids) >= people:
+            return False, f"Непьющих не может быть больше {people - 1} — тогда некому платить за алкоголь"
+
+        m["nondrink"] = ids
         return True, None
 
     if action == "paid":
@@ -933,6 +1066,9 @@ HELP = """🎄 ЧТО УМЕЕТ БОТ
 💰 ДЕНЬГИ
 /money 5000 8 25.12 — всего, человек, срок (админ)
 /money — кто сдал, кто нет
+/nondrink — отметить себя непьющим (ставка вдвое меньше)
+/nondrink @user — отметить другого (админ)
+/nondrink split — включить честный делёж (админ)
 /calc 5000/8 — калькулятор
 /remind — напомнить должникам
 /auto 20:00 — ежедневное напоминание
@@ -1354,6 +1490,7 @@ def money_text(d: dict) -> str:
                 "(всего, человек, до какого числа)\n\n"
                 "Калькулятор: /calc 5000/8")
 
+    r = money_rates(m)
     paid = paid_ids(d)
     unpaid = unpaid_ids(d)
     if paid:
@@ -1365,11 +1502,31 @@ def money_text(d: dict) -> str:
     else:
         line_unpaid = "❌ Не сдали: все сдали, красавцы!"
 
-    lines = ["💰 СКИДЫВАЕМСЯ", "",
-             f"Всего нужно: {m['total']} ₽",
-             f"Человек: {m['people']}",
-             f"С каждого: {m['per']} ₽", "",
-             line_paid, line_unpaid]
+    if r["on"]:
+        lines = ["💰 СКИДЫВАЕМСЯ — ЧЕСТНЫЙ ДЕЛЁЖ", "",
+                 f"Всего нужно: {m['total']} ₽",
+                 f"Человек: {m['people']}",
+                 "",
+                 f"🍖 Стол и бытовуха: {r['food']} ₽ — на всех {m['people']}",
+                 f"🍷 Алкоголь: {r['booze']} ₽ — только на пьющих {r['drinkers']}",
+                 "",
+                 f"👉 Пьющие ({r['drinkers']}): {r['per_drink']} ₽",
+                 f"👉 Не пьют ({r['nondrinkers']}): {r['per_nodrink']} ₽",
+                 f"   экономия {r['saved']} ₽", ""]
+    else:
+        lines = ["💰 СКИДЫВАЕМСЯ", "",
+                 f"Всего нужно: {m['total']} ₽",
+                 f"Человек: {m['people']}",
+                 f"С каждого: {m['per']} ₽", ""]
+
+    if m.get("nondrink"):
+        lines.append(f"🚫 Не пьют: {who_string(d, non_drink_ids(m))}")
+        if not r["on"]:
+            lines.append("   Включить делёж: /nondrink split")
+        lines.append("")
+
+    lines += [line_paid, line_unpaid]
+
     dl = days_left(m["deadline"])
     if dl:
         lines += ["", dl]
@@ -1400,16 +1557,95 @@ async def cmd_money(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             return
 
         m = d["money"]
-        extra = m["per"] * m["people"] - m["total"]
-        tail = f"\nЗапас от округления: {extra} ₽" if extra else ""
+        r = money_rates(m)
+        if r["on"]:
+            extra = (r["per_drink"] * r["drinkers"]
+                     + r["per_nodrink"] * r["nondrinkers"] - m["total"])
+            head = (f"👉 Пьющие ({r['drinkers']}): {r['per_drink']} ₽\n"
+                    f"👉 Не пьют ({r['nondrinkers']}): {r['per_nodrink']} ₽")
+        else:
+            extra = m["per"] * m["people"] - m["total"]
+            head = f"👉 С каждого: {m['per']} ₽"
+        tail = f"\nЗапас от округления: {extra} ₽" if extra > 0 else ""
         await update.message.reply_text(
-            f"Считаем: {m['total']} ₽ на {m['people']} чел.\n"
-            f"👉 С каждого: {m['per']} ₽{tail}\n\n" + money_text(d),
+            f"Считаем: {m['total']} ₽ на {m['people']} чел.\n{head}{tail}\n\n" + money_text(d),
             reply_markup=money_button_kb())
         return
 
     save(d)
     await update.message.reply_text(money_text(d), reply_markup=money_button_kb())
+
+
+def find_member(d: dict, q: str):
+    """Ищет участника по имени или @username."""
+    q = (q or "").strip().lstrip("@").lower()
+    if not q:
+        return None
+    for key, info in d["members"].items():
+        uname = (info.get("username") or "").lstrip("@").lower()
+        name = (info.get("name") or "").lower()
+        if q in (uname, name):
+            try:
+                return int(key)
+            except ValueError:
+                continue
+    return None
+
+
+async def cmd_nondrink(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    d = load()
+    remember(d, update.effective_user)
+    m = d["money"]
+    arg = " ".join(ctx.args).strip()
+    me = update.effective_user.id
+
+    # /nondrink split — включить или выключить честный делёж
+    if arg.lower() in ("split", "делёж", "дележ", "режим"):
+        if not is_admin(me):
+            save(d)
+            await update.message.reply_text("Режим включает только админ.")
+            return
+        if not m["total"]:
+            save(d)
+            await update.message.reply_text("Сначала задай сумму: /money 50000 16 31.12")
+            return
+        m["split"] = not bool(m.get("split"))
+        save(d)
+        await update.message.reply_text(
+            ("⚖️ Честный делёж включён\n\n" if m["split"] else "⚖️ Честный делёж выключен\n\n")
+            + money_text(d), reply_markup=money_button_kb())
+        return
+
+    # кого отмечаем: себя или указанного
+    target = me
+    if arg:
+        found = find_member(d, arg)
+        if not found:
+            save(d)
+            await update.message.reply_text(
+                f"Не нашёл «{arg}» среди тех, кто заходил в бота.\n"
+                "Пусть человек сам напишет /nondrink.")
+            return
+        target = found
+        if target != me and not is_admin(me):
+            save(d)
+            await update.message.reply_text("Отмечать других может только админ.")
+            return
+
+    ok, err = apply_action(d, me, "nondrink", {"user_id": target})
+    save(d)
+    if not ok:
+        await update.message.reply_text(err)
+        return
+
+    now_nd = target in non_drink_ids(d["money"])
+    amount = amount_for(d["money"], target)
+    who = "Ты" if target == me else label(d, target)
+    if now_nd:
+        text = f"🚫 {who} {'теперь не пьёшь' if target == me else 'теперь не пьёт'} — ставка {amount} ₽"
+    else:
+        text = f"🍷 {who} {'снова в пьющих' if target == me else 'снова в пьющих'} — ставка {amount} ₽"
+    await update.message.reply_text(text + "\n\n" + money_text(d))
 
 
 async def cmd_calc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1458,9 +1694,12 @@ async def cmd_remind(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Все сдали! 🎉")
         return
 
-    body = "\n".join(f"  • {label(d, u)}" for u in unpaid)
+    r = money_rates(m)
+    where = (f"Скинуться: пьющие {r['per_drink']} ₽, не пьющие {r['per_nodrink']} ₽."
+             if r["on"] else f"Скинуться по {m['per']} ₽.")
+    body = "\n".join(f"  • {label(d, u)} — {amount_for(m, u)} ₽" for u in unpaid)
     await update.message.reply_text(
-        f"🔔 НАПОМИНАНИЕ\n\nСкинуться по {m['per']} ₽.\n{days_left(m['deadline'])}\n\n"
+        f"🔔 НАПОМИНАНИЕ\n\n{where}\n{days_left(m['deadline'])}\n\n"
         f"Ещё не сдали ({len(unpaid)}):\n{body}\n\nОтметить оплату: /money")
 
 
@@ -1981,6 +2220,7 @@ def register_handlers(app: Application) -> None:
         ("cats", cmd_cats),
         ("who", cmd_who),
         ("money", cmd_money),
+        ("nondrink", cmd_nondrink),
         ("calc", cmd_calc),
         ("remind", cmd_remind),
         ("auto", cmd_auto),
