@@ -651,10 +651,15 @@ function ndbtn(id, nd){
 function mrow(mb, isMe){
   var pill = mb.nondrink ? '<span class="pill bad">не пьёт</span>'
                          : '<span class="pill ok">пьёт</span>';
+  var kick = (!isMe && S && S.me && S.me.admin)
+    ? '<button class="xg" style="margin-left:6px;opacity:.7" data-act="member_remove"' +
+      ' data-uid="' + mb.id + '" data-name="' + esc(mb.name) +
+      '" title="Убрать из списка">×</button>'
+    : '';
   return '<div class="row">' + av(mb) +
          '<div class="grow"><div class="name">' + esc(mb.name) +
            (isMe ? ' <span class="mini" style="display:inline;margin:0">(ты)</span>' : '') +
-           pill + '</div>' +
+           pill + kick + '</div>' +
          '<div class="sub">' + mb.sum + ' ₽</div></div>' +
          ndbtn(mb.id, mb.nondrink) + '</div>';
 }
@@ -733,7 +738,10 @@ function viewMoney(){
          '<input id="m-date" type="text" inputmode="numeric" placeholder="До какого числа, напр. 25.12" value="' + esc(m.deadline||"") + '">' +
          '<input id="m-booze" type="number" inputmode="numeric" placeholder="На алкоголь, % (обычно 50)" value="' + (m.booze_pct||50) + '">' +
          '<button class="btn small" id="m-save">Пересчитать</button>' +
-         '<div class="admin-note">При пересчёте отметки об оплате сбросятся. Отметки «не пьёт» сохранятся.</div></div>';
+         '<div class="admin-note">При пересчёте отметки об оплате сбросятся. Отметки «не пьёт» сохранятся.</div>' +
+         (S && S.ghosts ? '<div class="admin-note">👻 Ещё ' + S.ghosts +
+            ' просто запускали бота — в списке их нет. Убрать совсем: /ghosts</div>' : '') +
+         '</div>';
   }
   return h;
 }
@@ -959,6 +967,20 @@ document.getElementById("view").addEventListener("click", function(e){
       });
     } else if (confirm("Удалить позицию?")) {
       act("shop_remove", {id: rid});
+    }
+  } else if (a === "member_remove") {
+    var mid = +el.getAttribute("data-uid");
+    var mnm = el.getAttribute("data-name") || "этого человека";
+    var doKick = function(){
+      act("member_remove", {user_id: mid});
+    };
+    if (tg && tg.showConfirm) {
+      tg.showConfirm("Убрать " + mnm + " из списка? Вместе с ним снимутся " +
+                     "отметки об оплате, «не пьёт» и роли.", function(ok){
+        if (ok) doKick();
+      });
+    } else if (confirm("Убрать " + mnm + " из списка?")) {
+      doKick();
     }
   } else if (a === "finalize") {
     act(S && S.finalized ? "unfinalize" : "finalize", {});

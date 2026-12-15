@@ -112,6 +112,12 @@ def load() -> dict:
         data["money"].setdefault(k, v)
     data.setdefault("config", {}).setdefault("webapp_url", "")
 
+    # У записей, созданных до появления флага, его нет. Считаем их участниками,
+    # иначе после обновления люди разом пропали бы из всех списков.
+    for _entry in (data.get("members") or {}).values():
+        if isinstance(_entry, dict):
+            _entry.setdefault("active", True)
+
     # ── миграция: приводим данные к аккуратному виду ──
 
     # _id
@@ -267,9 +273,14 @@ def public_url() -> str:
 #  УТИЛИТЫ
 # ══════════════════════════════════════════════════════════════════════════════
 
-def remember(d: dict, user) -> None:
+def remember(d: dict, user, join: bool = False) -> None:
     """
-    Обновляем запись участника, не теряя того, что уже накопили.
+    Запоминаем профиль человека — имя, @ник, аватарку.
+
+    join=False — только кешируем профиль. Так приходит любой /start и просто
+    просмотр команд: человек ещё ничего не выбрал, и в списках он не мешает.
+    join=True — человек реально участвует: открыл панель, проголосовал,
+    записался на роль, сдал деньги. Только тогда он появляется в списках.
 
     photo_url приходит только в initData из веб-панели — в обычных
     апдейтах бота этого поля нет. Поэтому если аватарки в этот раз
@@ -285,7 +296,91 @@ def remember(d: dict, user) -> None:
     if photo:
         entry["photo_url"] = str(photo)
     entry.setdefault("photo_url", "")
+    if join:
+        entry["active"] = True
+    entry.setdefault("active", False)
     d["members"][key] = entry
+
+
+def mark_active(d: dict, uid) -> None:
+    """Человек что-то сделал — значит участник, показываем его в списках."""
+    entry = d["members"].get(str(uid))
+    if isinstance(entry, dict):
+        entry["active"] = True
+
+
+def is_active(d: dict, uid) -> bool:
+    """Участник или просто заходил поздороваться."""
+    entry = d["members"].get(str(uid))
+    if not isinstance(entry, dict):
+        return False
+    return bool(entry.get("active", True))
+
+
+def ghost_ids(d: dict) -> list:
+    """Кто лежит в базе, но ничего не выбирал: запустил бота и ушёл."""
+    out = []
+    for key, info in d["members"].items():
+        if isinstance(info, dict) and info.get("active", True):
+            continue
+        try:
+            out.append(int(key))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _int_or_none(v):
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def forget_member(d: dict, uid) -> bool:
+    """
+    Убираем человека отовсюду: из участников, из денег, из разделов,
+    из ролей, из голосований и из «кто что купил».
+
+    Возвращает True, если запись действительно была.
+    """
+    ui = _int_or_none(uid)
+    if ui is None:
+        return False
+    existed = d["members"].pop(str(ui), None) is not None
+
+    m = d["money"]
+    for field in ("paid", "nondrink"):
+        m[field] = [u for u in (m.get(field) or []) if _int_or_none(u) != ui]
+
+    for cat in d.get("cats") or []:
+        for item in cat.get("items") or []:
+            item["users"] = [u for u in (item.get("users") or [])
+                             if _int_or_none(u) != ui]
+
+    for role in d.get("roles") or []:
+        role["users"] = [u for u in (role.get("users") or [])
+                        if _int_or_none(u) != ui]
+
+    for dish in d.get("dishes") or []:
+        for field in ("up", "down"):
+            dish[field] = [u for u in (dish.get(field) or [])
+                           if _int_or_none(u) != ui]
+
+    for item in d.get("shop") or []:
+        if _int_or_none(item.get("by")) == ui:
+            item["by"] = None
+
+    for poll in d.get("polls") or []:
+        opts = poll.get("options") or {}
+        for key in list(opts):
+            opts[key] = [u for u in (opts[key] or []) if _int_or_none(u) != ui]
+
+    cfg = d.get("config") or {}
+    if isinstance(cfg.get("unmatched"), list):
+        cfg["unmatched"] = [u for u in cfg["unmatched"] if _int_or_none(u) != ui]
+
+    return existed
 
 
 def label(d: dict, uid) -> str:
@@ -324,7 +419,9 @@ def paid_ids(d: dict) -> list:
 def unpaid_ids(d: dict) -> list:
     paid = paid_ids(d)
     out = []
-    for key in d["members"]:
+    for key, info in d["members"].items():
+        if isinstance(info, dict) and info.get("active", True) is False:
+            continue                      # просто запустил бота — не должник
         try:
             ui = int(key)
         except ValueError:
@@ -542,6 +639,8 @@ async def handle_avatar(request: web.Request) -> web.Response:
 def members_list(d: dict, nd_ids: list) -> list:
     out = []
     for key, info in d["members"].items():
+        if isinstance(info, dict) and info.get("active", True) is False:
+            continue                      # гость — не показываем в списке
         try:
             ui = int(key)
         except ValueError:
@@ -801,7 +900,9 @@ def build_state(d: dict, uid: int) -> dict:
             "member_list": [{**mb, "sum": amount_for(m, mb["id"])}
                             for mb in members_list(d, nd_ids)],
         },
-        "members_count": len(d["members"]),
+        "members_count": sum(1 for v in d["members"].values()
+                             if not isinstance(v, dict) or v.get("active", True)),
+        "ghosts": len(ghost_ids(d)),
         "unmatched": d.get("config", {}).get("unmatched", []),
         "recipes": sorted((d.get("recipes") or {}).keys()),
         "shop_hidden": len(d.get("config", {}).get("shop_hidden") or []),
@@ -809,6 +910,14 @@ def build_state(d: dict, uid: int) -> dict:
 
 
 def apply_action(d: dict, uid: int, action: str, p: dict):
+    """Успешное действие означает участие — человека показываем в списках."""
+    ok, error = _apply_action(d, uid, action, p)
+    if ok:
+        mark_active(d, uid)
+    return ok, error
+
+
+def _apply_action(d: dict, uid: int, action: str, p: dict):
     """Возвращает (ok, error). Меняет d в памяти."""
     if action == "pref":
         cat = next((c for c in d["cats"] if c["id"] == p.get("cat_id")), None)
@@ -915,6 +1024,18 @@ def apply_action(d: dict, uid: int, action: str, p: dict):
         else:
             paid.append(uid)
         m["paid"] = paid
+        return True, None
+
+    if action == "member_remove":
+        if not is_admin(uid):
+            return False, "Убирать из списка может только админ"
+        target = _int_or_none(p.get("user_id"))
+        if target is None:
+            return False, "Не понял, кого убирать"
+        if target == int(uid):
+            return False, "Себя из списка убрать нельзя"
+        if not forget_member(d, target):
+            return False, "Такого уже нет в списке"
         return True, None
 
     if action == "money":
@@ -1144,7 +1265,7 @@ async def handle_state(request: web.Request) -> web.Response:
 
     try:
         d = load()
-        remember(d, _as_user(user))
+        remember(d, _as_user(user), join=True)   # открыл панель — он участник
         save(d)
         return web.json_response({"ok": True, "state": build_state(d, int(user["id"]))})
     except Exception as e:
@@ -1162,7 +1283,7 @@ async def handle_action(request: web.Request) -> web.Response:
 
     try:
         d = load()
-        remember(d, _as_user(user))
+        remember(d, _as_user(user), join=True)
 
         payload = body.get("payload") or {}
         if not isinstance(payload, dict):
@@ -1244,6 +1365,10 @@ HELP = """🎄 ЧТО УМЕЕТ БОТ
 /roles Уборка у Казаха | Закупка еды | Готовка | Мангал
 /roles — список с кнопками «Записаться» / «Выйти»
 (в одну роль могут записаться несколько человек)
+
+👥 СПИСОК УЧАСТНИКОВ
+/kick @имя — убрать человека из списка (админ)
+/ghosts — кто только запускал бота (админ)
 
 🗑 /reset да — сбросить ВСЁ"""
 
@@ -2308,6 +2433,102 @@ async def cb_paid(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     await q.edit_message_text(money_text(d), reply_markup=money_button_kb())
 
 
+# ── список участников ─────────────────────────────────────────────────────────
+
+async def cmd_kick(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Убрать человека из списка участников (только админ)."""
+    d = load()
+    me = update.effective_user.id
+    remember(d, update.effective_user, join=True)
+
+    if not is_admin(me):
+        save(d)
+        await update.message.reply_text("Убирать из списка может только админ.")
+        return
+
+    arg = " ".join(ctx.args).strip()
+    reply = getattr(update.message, "reply_to_message", None)
+    target = None
+    if reply is not None and getattr(reply, "from_user", None):
+        target = reply.from_user.id            # ответом на сообщение — самый надёжный способ
+    elif arg:
+        target = _int_or_none(arg) or find_member(d, arg)
+
+    if target is None:
+        save(d)
+        await update.message.reply_text(
+            "Кого убрать?\n\n"
+            "/kick @имя — по нику\n"
+            "/kick 123456789 — по ID\n"
+            "Или ответь на сообщение человека и напиши /kick\n\n"
+            "Кто просто заходил: /ghosts")
+        return
+
+    if int(target) == int(me):
+        save(d)
+        await update.message.reply_text("Себя из списка убрать нельзя.")
+        return
+
+    was = label(d, target)
+    if not forget_member(d, target):
+        save(d)
+        await update.message.reply_text(f"«{was}» и так не было в списке.")
+        return
+
+    save(d)
+    left = len(members_list(d, non_drink_ids(d["money"])))
+    await update.message.reply_text(
+        f"🗑 «{was}» убран из списка.\n"
+        f"Вместе с ним сняты отметки об оплате, «не пьёт», выбор в разделах и роли.\n\n"
+        f"В списке осталось: {left}")
+
+
+async def cmd_ghosts(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Показать тех, кто только запускал бота и ничего не выбирал."""
+    d = load()
+    me = update.effective_user.id
+    remember(d, update.effective_user, join=True)
+    save(d)
+
+    if not is_admin(me):
+        await update.message.reply_text("Список гостей видит только админ.")
+        return
+
+    ghosts = ghost_ids(d)
+    if not ghosts:
+        await update.message.reply_text(
+            "👻 Гостей нет — в списке только те, кто реально участвует.")
+        return
+
+    names = ", ".join(label(d, u) for u in ghosts[:40])
+    if len(ghosts) > 40:
+        names += f" и ещё {len(ghosts) - 40}"
+    await update.message.reply_text(
+        f"👻 Просто заходили ({len(ghosts)}):\n{names}\n\n"
+        "В списках они не мешают: не висят в «не сдали» и не считаются "
+        "участниками. Можно убрать совсем.",
+        reply_markup=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("🗑 Убрать всех", callback_data="ghost_clear")]]))
+
+
+async def cb_ghost_clear(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    d = load()
+    if not is_admin(q.from_user.id):
+        await q.answer("Только админ", show_alert=True)
+        return
+
+    ghosts = ghost_ids(d)
+    for u in ghosts:
+        forget_member(d, u)
+    save(d)
+
+    left = len(members_list(d, non_drink_ids(d["money"])))
+    await q.answer(f"Убрано: {len(ghosts)}")
+    await q.edit_message_text(
+        f"🗑 Убрал {len(ghosts)} гостей.\nВ списке осталось: {left}")
+
+
 # ── сброс ─────────────────────────────────────────────────────────────────────
 
 async def cmd_reset(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -2388,6 +2609,8 @@ def register_handlers(app: Application) -> None:
         ("recipe", cmd_recipe),
         ("restore", cmd_restore),
         ("roles", cmd_roles),
+        ("kick", cmd_kick),
+        ("ghosts", cmd_ghosts),
         ("reset", cmd_reset),
     ]
     for name, fn in cmds:
@@ -2401,6 +2624,7 @@ def register_handlers(app: Application) -> None:
     app.add_handler(CallbackQueryHandler(cb_role_take, pattern=r"^role_take:\d+$"))
     app.add_handler(CallbackQueryHandler(cb_role_leave, pattern=r"^role_leave:\d+$"))
     app.add_handler(CallbackQueryHandler(cb_paid, pattern=r"^paid_toggle$"))
+    app.add_handler(CallbackQueryHandler(cb_ghost_clear, pattern=r"^ghost_clear$"))
     app.add_error_handler(on_error)
 
 
