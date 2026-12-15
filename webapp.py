@@ -249,6 +249,15 @@ button.btn.inline{
   width:auto;min-width:104px;margin:0;padding:8px 13px;font-size:13px;
   flex:0 0 auto;box-shadow:none;
 }
+button.btn.tight{min-width:0;padding:8px 10px;font-size:12.5px;white-space:nowrap}
+.ava{
+  width:34px;height:34px;border-radius:50%;flex:0 0 auto;position:relative;
+  display:flex;align-items:center;justify-content:center;overflow:hidden;
+  background:rgba(255,255,255,.09);border:1px solid rgba(255,255,255,.12);
+  font-size:13.5px;font-weight:800;color:var(--gold-soft);
+}
+.ava span{line-height:1}
+.ava img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block}
 button.btn[disabled]{opacity:.45}
 .pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11.5px;font-weight:800;margin-left:6px}
 .pill.ok{background:rgba(65,209,126,.18);color:var(--ok)}
@@ -603,9 +612,51 @@ function viewCats(){
 }
 
 function pn(x){ return (x && x.name) ? x.name : x; }
+
+/* Аватарка: если Telegram отдал фото — показываем его,
+   иначе остаётся первая буква имени. Картинка грузится поверх буквы,
+   так что при ошибке загрузки буква просто остаётся видна. */
+function av(x){
+  var nm = (x && typeof x === "object" && x.name) ? String(x.name) : "";
+  var ini = ((nm.replace(/^@/, "") || "?")[0] || "?").toUpperCase();
+  var ph  = (x && typeof x === "object" && x.photo) ? String(x.photo) : "";
+  return '<div class="ava"><span>' + esc(ini) + '</span>' +
+         (ph ? '<img src="' + esc(ph) + '" alt="" loading="lazy"' +
+               ' referrerpolicy="no-referrer" onerror="this.remove()">' : '') +
+         '</div>';
+}
+
 function ps(x){
-  if (!x || !x.sum) return "";
-  return '<div class="vbadge' + (x.nd ? ' bad' : '') + '">' + x.sum + ' ₽' + (x.nd ? ' 🚫' : '') + '</div>';
+  var sum = (x && typeof x === "object") ? x.sum : x;
+  if (!sum) return "";
+  return '<div class="vbadge">' + sum + ' ₽</div>';
+}
+
+/* Строка человека: аватарка, имя, сумма рядом — никаких значков запрета */
+function prow(mark, x){
+  var nd = (x && typeof x === "object") ? !!x.nd : false;
+  var sub = nd ? '<div class="sub">не пьёт — платит только за стол</div>' : "";
+  return '<div class="row">' + av(x) +
+         '<div class="grow"><div class="name">' + mark + ' ' + esc(pn(x)) + '</div>' + sub + '</div>' +
+         ps(x) + '</div>';
+}
+
+function ndbtn(id, nd){
+  return '<button class="btn inline tight' + (nd ? ' ghost' : '') +
+         '" data-act="nondrink" data-uid="' + id + '">' +
+         (nd ? '↩️ Снять' : '🚫 Не пьёт') + '</button>';
+}
+
+/* Строка в списке «кто не пьёт»: статус словом, сумма пересчитывается сразу */
+function mrow(mb, isMe){
+  var pill = mb.nondrink ? '<span class="pill bad">не пьёт</span>'
+                         : '<span class="pill ok">пьёт</span>';
+  return '<div class="row">' + av(mb) +
+         '<div class="grow"><div class="name">' + esc(mb.name) +
+           (isMe ? ' <span class="mini" style="display:inline;margin:0">(ты)</span>' : '') +
+           pill + '</div>' +
+         '<div class="sub">' + mb.sum + ' ₽</div></div>' +
+         ndbtn(mb.id, mb.nondrink) + '</div>';
 }
 
 function viewMoney(){
@@ -625,17 +676,19 @@ function viewMoney(){
          (m.split
            ? '<div class="tile"><div class="k">Пьющие · ' + m.drinkers + '</div><div class="v">' + m.per_drink + ' ₽</div></div>' +
              '<div class="tile"><div class="k">Не пьют · ' + m.nondrinkers + '</div><div class="v">' + m.per_nodrink + ' ₽</div></div>'
-           : '<div class="tile"><div class="k">С каждого</div><div class="v">' + m.per + ' ₽</div></div>') +
+           : '<div class="tile"><div class="k">С каждого</div><div class="v">' + m.per + ' ₽</div></div>' +
+             '<div class="tile"><div class="k">Не пьют</div><div class="v" style="font-size:15px">пока никто</div></div>') +
          '<div class="tile"><div class="k">Сдали</div><div class="v">' + m.paid.length + '/' + m.people + '</div></div>' +
+         '<div class="tile"><div class="k">Твоя ставка</div><div class="v">' + m.my_sum + ' ₽</div></div>' +
          '</div>' +
          (m.split ? '<div class="mini">Стол ' + m.food + ' ₽ — на всех · алкоголь ' + m.booze +
-                    ' ₽ — на ' + m.drinkers + ' чел.<br>Непьющий экономит ' + m.saved + ' ₽</div>' : '') +
+                    ' ₽ — на ' + m.drinkers + ' чел.</div>' : '') +
          (m.deadline_note ? '<div class="mini">' + esc(m.deadline_note) + '</div>' : '') +
          '</div>';
 
     h += '<div class="card"><h2>Кто сдал</h2>';
     if (m.paid.length) {
-      for (var i=0;i<m.paid.length;i++) h += '<div class="row"><div class="grow"><div class="name">✅ ' + esc(pn(m.paid[i])) + '</div></div>' + ps(m.paid[i]) + '</div>';
+      for (var i=0;i<m.paid.length;i++) h += prow("✅", m.paid[i]);
     } else {
       h += '<div class="mini" style="margin:0">Пока никто</div>';
     }
@@ -643,7 +696,7 @@ function viewMoney(){
 
     if (m.unpaid.length) {
       h += '<div class="card"><h2>Ещё не сдали (' + m.unpaid.length + ')</h2>';
-      for (var j=0;j<m.unpaid.length;j++) h += '<div class="row"><div class="grow"><div class="name">❌ ' + esc(pn(m.unpaid[j])) + '</div></div>' + ps(m.unpaid[j]) + '</div>';
+      for (var j=0;j<m.unpaid.length;j++) h += prow("❌", m.unpaid[j]);
       h += '</div>';
     } else {
       h += '<div class="card"><h2>Ещё не сдали</h2><div class="mini" style="margin:0">Все сдали 🎉</div></div>';
@@ -651,22 +704,20 @@ function viewMoney(){
 
     h += '<button class="btn" data-act="paid">' + (m.i_paid ? "↩️ Снять отметку" : "✅ Я скинул · " + m.my_sum + " ₽") + '</button>';
 
-    h += '<div class="card"><h2>Честный делёж</h2>' +
-         '<div class="mini" style="margin-top:0">Бюджет делим пополам: стол — на всех, алкоголь — только на пьющих. Непьющий платит примерно вдвое меньше.</div>' +
-         '<button class="btn small" data-act="nondrink" data-uid="' + S.me.id + '" style="margin-top:12px">' +
-           (m.i_nondrink ? '🍷 Я пью — снять отметку' : '🚫 Я не пью') + '</button>' +
-         (m.split_on && !m.nondrinkers ? '<div class="mini">Режим включён, но никто не отмечен — пока считаю по-старому.</div>' : '');
+    h += '<div class="card" style="margin-top:14px"><h2>Кто не пьёт</h2>' +
+         '<div class="mini" style="margin-top:0">Бюджет делим пополам: стол — на всех, алкоголь — только на пьющих. ' +
+         'Отметил себя — ставка сразу стала вдвое меньше.</div>' +
+         mrow({id: S.me.id, name: S.me.name, photo: m.my_photo,
+               sum: m.my_sum, nondrink: m.i_nondrink}, true);
     if (S.me.admin) {
-      h += '<button class="btn small" data-act="split_toggle">' +
-           (m.split_on ? '↩️ Выключить делёж' : '⚖️ Включить честный делёж') + '</button>';
-      if (m.member_list.length) {
-        h += '<div class="mini" style="margin-top:12px">Отметь, кто не пьёт:</div>';
-        for (var k=0;k<m.member_list.length;k++) {
-          var mb = m.member_list[k];
-          h += '<div class="row"><div class="grow"><div class="name">' + esc(mb.name) + '</div></div>' +
-               '<button class="btn inline' + (mb.nondrink ? '' : ' ghost') + '" data-act="nondrink" data-uid="' + mb.id + '">' +
-               (mb.nondrink ? '🚫 не пьёт' : '🍷 пьёт') + '</button></div>';
-        }
+      var others = [];
+      for (var k=0;k<m.member_list.length;k++)
+        if (m.member_list[k].id !== S.me.id) others.push(m.member_list[k]);
+      if (others.length) {
+        h += '<div class="mini">Отметь остальных — сумма пересчитается сразу:</div>';
+        for (var o=0;o<others.length;o++) h += mrow(others[o], false);
+      } else {
+        h += '<div class="mini">Кроме тебя в панель пока никто не заходил — отмечать некого.</div>';
       }
     }
     h += '</div>';
@@ -678,7 +729,7 @@ function viewMoney(){
          '<input id="m-people" type="number" inputmode="numeric" placeholder="Человек" value="' + (m.people||"") + '">' +
          '<input id="m-date" type="text" inputmode="numeric" placeholder="До какого числа, напр. 25.12" value="' + esc(m.deadline||"") + '">' +
          '<button class="btn small" id="m-save">Пересчитать</button>' +
-         '<div class="admin-note">При пересчёте отметки об оплате сбросятся.</div></div>';
+         '<div class="admin-note">При пересчёте отметки об оплате сбросятся. Отметки «не пьёт» сохранятся.</div></div>';
   }
   return h;
 }
@@ -873,8 +924,6 @@ document.getElementById("view").addEventListener("click", function(e){
     act("paid", {});
   } else if (a === "nondrink") {
     act("nondrink", {user_id: +el.getAttribute("data-uid")});
-  } else if (a === "split_toggle") {
-    act("money_split", {});
   } else if (a === "shop") {
     act("shop_toggle", {id: +el.getAttribute("data-id")});
   } else if (a === "role_join") {

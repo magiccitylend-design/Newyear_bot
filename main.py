@@ -265,9 +265,24 @@ def public_url() -> str:
 # ══════════════════════════════════════════════════════════════════════════════
 
 def remember(d: dict, user) -> None:
+    """
+    Обновляем запись участника, не теряя того, что уже накопили.
+
+    photo_url приходит только в initData из веб-панели — в обычных
+    апдейтах бота этого поля нет. Поэтому если аватарки в этот раз
+    нет, оставляем ту, что уже лежит.
+    """
     uname = f"@{user.username}" if getattr(user, "username", None) else ""
     name = getattr(user, "first_name", None) or "Гость"
-    d["members"][str(user.id)] = {"name": name, "username": uname}
+    key = str(user.id)
+    entry = dict(d["members"].get(key) or {})
+    entry["name"] = name
+    entry["username"] = uname
+    photo = getattr(user, "photo_url", None)
+    if photo:
+        entry["photo_url"] = str(photo)
+    entry.setdefault("photo_url", "")
+    d["members"][key] = entry
 
 
 def label(d: dict, uid) -> str:
@@ -337,7 +352,8 @@ def money_rates(m: dict) -> dict:
     Стол платят все, алкоголь только пьющие. Поэтому непьющий платит
     примерно вдвое меньше, а сумма всё равно сходится к общей кассе.
 
-    Без дележа (или если непьющих нет) — обычная равная ставка.
+    Включать ничего не надо: как только кто-то отмечен непьющим,
+    счёт пересчитывается сам. Нет отмеченных — обычная равная ставка.
     """
     total = int(m.get("total") or 0)
     people = int(m.get("people") or 0)
@@ -353,8 +369,8 @@ def money_rates(m: dict) -> dict:
     res["nondrinkers"] = nd
     res["drinkers"] = people - nd
 
-    # делить нечего: выключено, непьющих нет или пьющих вообще нет
-    if not m.get("split") or nd <= 0 or nd >= people:
+    # делить нечего: непьющих нет или пьющих вообще нет
+    if nd <= 0 or nd >= people:
         return res
 
     food = total // 2          # стол + посуда + бытовуха — на всех
@@ -385,6 +401,12 @@ def amount_for(m: dict, uid) -> int:
     return r["per_drink"]
 
 
+def photo_of(d: dict, uid) -> str:
+    """Аватарка участника — если он хоть раз открывал панель."""
+    info = d["members"].get(str(uid)) or {}
+    return str(info.get("photo_url") or "")
+
+
 def members_list(d: dict, nd_ids: list) -> list:
     out = []
     for key, info in d["members"].items():
@@ -394,6 +416,7 @@ def members_list(d: dict, nd_ids: list) -> list:
             continue
         out.append({"id": ui,
                     "name": label(d, ui),
+                    "photo": photo_of(d, ui),
                     "nondrink": ui in nd_ids})
     out.sort(key=lambda x: x["name"].lower())
     return out
@@ -626,13 +649,13 @@ def build_state(d: dict, uid: int) -> dict:
             "deadline": m["deadline"],
             "deadline_note": days_left(m["deadline"]),
             "paid": [{"name": label(d, u), "sum": amount_for(m, u),
-                      "nd": u in nd_ids} for u in paid],
+                      "photo": photo_of(d, u), "nd": u in nd_ids} for u in paid],
             "unpaid": [{"name": label(d, u), "sum": amount_for(m, u),
-                        "nd": u in nd_ids} for u in unpaid],
+                        "photo": photo_of(d, u), "nd": u in nd_ids} for u in unpaid],
             "i_paid": uid in paid,
             "remind_time": m.get("remind_time", ""),
             "split": bool(rates["on"]),
-            "split_on": bool(m.get("split")),
+            "my_photo": photo_of(d, uid),
             "drinkers": rates["drinkers"],
             "nondrinkers": rates["nondrinkers"],
             "per_drink": rates["per_drink"],
@@ -642,7 +665,8 @@ def build_state(d: dict, uid: int) -> dict:
             "saved": rates["saved"],
             "i_nondrink": uid in nd_ids,
             "my_sum": amount_for(m, uid),
-            "member_list": members_list(d, nd_ids),
+            "member_list": [{**mb, "sum": amount_for(m, mb["id"])}
+                            for mb in members_list(d, nd_ids)],
         },
         "members_count": len(d["members"]),
         "unmatched": d.get("config", {}).get("unmatched", []),
@@ -978,6 +1002,7 @@ def _as_user(user):
         "id": user["id"],
         "first_name": user.get("first_name"),
         "username": user.get("username"),
+        "photo_url": user.get("photo_url"),
     })()
 
 
@@ -1068,7 +1093,7 @@ HELP = """🎄 ЧТО УМЕЕТ БОТ
 /money — кто сдал, кто нет
 /nondrink — отметить себя непьющим (ставка вдвое меньше)
 /nondrink @user — отметить другого (админ)
-/nondrink split — включить честный делёж (админ)
+(делёж включается сам, как только есть отметка)
 /calc 5000/8 — калькулятор
 /remind — напомнить должникам
 /auto 20:00 — ежедневное напоминание
@@ -1519,11 +1544,12 @@ def money_text(d: dict) -> str:
                  f"Человек: {m['people']}",
                  f"С каждого: {m['per']} ₽", ""]
 
-    if m.get("nondrink"):
-        lines.append(f"🚫 Не пьют: {who_string(d, non_drink_ids(m))}")
-        if not r["on"]:
-            lines.append("   Включить делёж: /nondrink split")
-        lines.append("")
+    nd_list = non_drink_ids(m)
+    if nd_list:
+        lines.append(f"🚫 Не пьют: {who_string(d, nd_list)}")
+    else:
+        lines.append("🚫 Не пьют: пока никто — /nondrink, чтобы отметить себя")
+    lines.append("")
 
     lines += [line_paid, line_unpaid]
 
@@ -1595,25 +1621,18 @@ def find_member(d: dict, q: str):
 async def cmd_nondrink(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     d = load()
     remember(d, update.effective_user)
-    m = d["money"]
     arg = " ".join(ctx.args).strip()
     me = update.effective_user.id
 
-    # /nondrink split — включить или выключить честный делёж
+    # раньше тут был переключатель режима — теперь он не нужен
     if arg.lower() in ("split", "делёж", "дележ", "режим"):
-        if not is_admin(me):
-            save(d)
-            await update.message.reply_text("Режим включает только админ.")
-            return
-        if not m["total"]:
-            save(d)
-            await update.message.reply_text("Сначала задай сумму: /money 50000 16 31.12")
-            return
-        m["split"] = not bool(m.get("split"))
         save(d)
         await update.message.reply_text(
-            ("⚖️ Честный делёж включён\n\n" if m["split"] else "⚖️ Честный делёж выключен\n\n")
-            + money_text(d), reply_markup=money_button_kb())
+            "⚖️ Честный делёж включается сам — как только кого-то отметишь\n"
+            "непьющим, ставки пересчитаются автоматически.\n\n"
+            "/nondrink — отметить себя\n"
+            "/nondrink @имя — отметить другого",
+            reply_markup=money_button_kb())
         return
 
     # кого отмечаем: себя или указанного
