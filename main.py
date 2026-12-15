@@ -17,9 +17,11 @@ import hmac
 import hashlib
 import asyncio
 import logging
+import time
 from datetime import datetime, time as dtime
 from urllib.parse import parse_qsl
 
+import aiohttp
 from aiohttp import web
 
 from telegram import (
@@ -82,6 +84,7 @@ def default_state() -> dict:
             "total": 0,
             "people": 0,
             "per": 0,
+            "booze_pct": 50,     # сколько процентов бюджета уходит на алкоголь
             "deadline": "",
             "paid": [],
             "chat_id": None,
@@ -373,8 +376,19 @@ def money_rates(m: dict) -> dict:
     if nd <= 0 or nd >= people:
         return res
 
-    food = total // 2          # стол + посуда + бытовуха — на всех
-    booze = total - food       # алкоголь — только на пьющих
+    # Доля алкоголя в бюджете. 50% — дефолт: делим пополам. Меньше процент —
+    # меньше скидка непьющему и меньше надбавка пьющим.
+    try:
+        pct = int(m.get("booze_pct", 50))
+    except (TypeError, ValueError):
+        pct = 50
+    pct = max(0, min(100, pct))
+
+    booze = total * pct // 100  # алкоголь — только на пьющих
+    food = total - booze        # стол + посуда + бытовуха — на всех
+    if booze <= 0:
+        return res              # делить нечего: на алкоголь не тратимся
+
     per_food = -(-food // people)
     per_booze = -(-booze // (people - nd))
 
@@ -382,6 +396,7 @@ def money_rates(m: dict) -> dict:
         "on": True,
         "food": food,
         "booze": booze,
+        "pct": pct,
         "per_drink": per_food + per_booze,
         "per_nodrink": per_food,
         "saved": per_booze,
@@ -401,10 +416,127 @@ def amount_for(m: dict, uid) -> int:
     return r["per_drink"]
 
 
+# ── АВАТАРКИ ─────────────────────────────────────────────────────────────────
+# Telegram отдаёт photo_url только для того, кто сам открыл панель. Чтобы фото
+# было у всех, бот сам запрашивает его через Bot API и кладёт на диск, а панель
+# берёт картинку с нашего же адреса. Токен в ссылку не попадает.
+
+AVATAR_DIR = os.path.join(DATA_DIR, "avatars")
+AVATAR_TTL = 7 * 24 * 60 * 60        # когда перезапрашивать фото
+AVATAR_MISS_TTL = 6 * 60 * 60        # как долго помним «фото нет»
+_avatar_locks: dict = {}
+
+
+def avatar_sig(uid) -> str:
+    """Подпись ссылки, чтобы аватарки нельзя было перебрать по номерам."""
+    key = (TOKEN or "local").encode()
+    return hmac.new(key, f"ava:{int(uid)}".encode(), hashlib.sha256).hexdigest()[:16]
+
+
+def avatar_url(uid) -> str:
+    try:
+        uid = int(uid)
+    except (TypeError, ValueError):
+        return ""
+    return f"/avatar/{uid}?h={avatar_sig(uid)}"
+
+
 def photo_of(d: dict, uid) -> str:
-    """Аватарка участника — если он хоть раз открывал панель."""
+    """
+    Ссылка на аватарку участника.
+
+    Если бот умеет ходить в Telegram — отдаём свой адрес: сервер сам достанет
+    фото и закеширует. Без токена остаётся то, что пришло из initData.
+    """
+    if TOKEN:
+        return avatar_url(uid)
     info = d["members"].get(str(uid)) or {}
     return str(info.get("photo_url") or "")
+
+
+def _avatar_cache(uid: int) -> tuple:
+    os.makedirs(AVATAR_DIR, exist_ok=True)
+    return (os.path.join(AVATAR_DIR, f"{uid}.img"),
+            os.path.join(AVATAR_DIR, f"{uid}.miss"))
+
+
+async def fetch_avatar_bytes(uid: int):
+    """Фото профиля через Bot API. None — если фото нет или Telegram молчит."""
+    if not TOKEN:
+        return None
+    api = f"https://api.telegram.org/bot{TOKEN}"
+    try:
+        timeout = aiohttp.ClientTimeout(total=10)
+        async with aiohttp.ClientSession(timeout=timeout) as sess:
+            async with sess.get(f"{api}/getUserProfilePhotos",
+                                params={"user_id": uid, "limit": 1}) as r:
+                data = await r.json(content_type=None)
+            photos = ((data or {}).get("result") or {}).get("photos") or []
+            if not photos:
+                return None
+            file_id = photos[-1][-1]["file_id"]   # последний размер = самый крупный
+
+            async with sess.get(f"{api}/getFile", params={"file_id": file_id}) as r:
+                info = ((await r.json(content_type=None)) or {}).get("result") or {}
+            path = info.get("file_path")
+            if not path:
+                return None
+
+            async with sess.get(f"https://api.telegram.org/file/bot{TOKEN}/{path}") as r:
+                if r.status != 200:
+                    return None
+                blob = await r.read()
+            return blob if 0 < len(blob) <= 5 * 1024 * 1024 else None
+    except Exception:
+        logger.warning("Аватарка %s: не удалось скачать", uid)
+        return None
+
+
+def _image_type(blob: bytes) -> str:
+    if blob[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if blob[:4] == b"RIFF":
+        return "image/webp"
+    return "image/jpeg"
+
+
+async def handle_avatar(request: web.Request) -> web.Response:
+    """Отдаём аватарку: из кеша, иначе качаем у Telegram, иначе 404."""
+    try:
+        uid = int(request.match_info.get("uid", ""))
+    except (TypeError, ValueError):
+        raise web.HTTPNotFound()
+    if request.query.get("h") != avatar_sig(uid):
+        raise web.HTTPForbidden()
+
+    img, miss = _avatar_cache(uid)
+
+    def sent(path):
+        with open(path, "rb") as f:
+            blob = f.read()
+        return web.Response(body=blob, content_type=_image_type(blob),
+                            headers={"Cache-Control": "public, max-age=86400"})
+
+    if os.path.exists(img) and time.time() - os.path.getmtime(img) < AVATAR_TTL:
+        return sent(img)
+    if os.path.exists(miss) and time.time() - os.path.getmtime(miss) < AVATAR_MISS_TTL:
+        raise web.HTTPNotFound()
+
+    lock = _avatar_locks.setdefault(uid, asyncio.Lock())
+    async with lock:                       # один запрос за раз, без дублей
+        if os.path.exists(img) and time.time() - os.path.getmtime(img) < AVATAR_TTL:
+            return sent(img)
+        blob = await fetch_avatar_bytes(uid)
+        if blob:
+            tmp = img + ".tmp"
+            with open(tmp, "wb") as f:
+                f.write(blob)
+            os.replace(tmp, img)
+            if os.path.exists(miss):
+                os.remove(miss)
+            return sent(img)
+        open(miss, "wb").close()
+        raise web.HTTPNotFound()
 
 
 def members_list(d: dict, nd_ids: list) -> list:
@@ -655,6 +787,7 @@ def build_state(d: dict, uid: int) -> dict:
             "i_paid": uid in paid,
             "remind_time": m.get("remind_time", ""),
             "split": bool(rates["on"]),
+            "booze_pct": int(m.get("booze_pct", 50)),
             "my_photo": photo_of(d, uid),
             "drinkers": rates["drinkers"],
             "nondrinkers": rates["nondrinkers"],
@@ -748,15 +881,6 @@ def apply_action(d: dict, uid: int, action: str, p: dict):
         d["finalized"] = False
         return True, None
 
-    if action == "money_split":
-        if not is_admin(uid):
-            return False, "Только админ"
-        m = d["money"]
-        if not m["total"]:
-            return False, "Сначала задайте сумму"
-        m["split"] = not bool(m.get("split"))
-        return True, None
-
     if action == "nondrink":
         m = d["money"]
         raw = p.get("user_id")
@@ -775,7 +899,8 @@ def apply_action(d: dict, uid: int, action: str, p: dict):
 
         people = int(m.get("people") or 0)
         if people and len(ids) >= people:
-            return False, f"Непьющих не может быть больше {people - 1} — тогда некому платить за алкоголь"
+            return False, (f"Непьющих не может быть больше {people - 1} — "
+                           "тогда некому платить за алкоголь")
 
         m["nondrink"] = ids
         return True, None
@@ -809,9 +934,14 @@ def apply_action(d: dict, uid: int, action: str, p: dict):
             if not dt:
                 return False, "Не понял дату. Пример: 25.12"
             deadline = dt.strftime("%d.%m.%Y")
+        try:
+            pct = int(float(str(p.get("booze_pct", d["money"].get("booze_pct", 50))).replace(",", ".")))
+        except (TypeError, ValueError):
+            pct = int(d["money"].get("booze_pct", 50))
         d["money"].update({
             "total": total,
             "people": people,
+            "booze_pct": max(0, min(100, pct)),
             "per": -(-total // people),
             "deadline": deadline,
             "paid": [],
@@ -1062,6 +1192,7 @@ def build_web_app() -> web.Application:
     app.router.add_get("/health", handle_health)
     app.router.add_post("/api/state", handle_state)
     app.router.add_post("/api/action", handle_action)
+    app.router.add_get("/avatar/{uid}", handle_avatar)
     return app
 
 
@@ -1090,6 +1221,7 @@ HELP = """🎄 ЧТО УМЕЕТ БОТ
 
 💰 ДЕНЬГИ
 /money 5000 8 25.12 — всего, человек, срок (админ)
+/money 48000 16 31.12 30 — 4-е число: сколько % бюджета на алкоголь
 /money — кто сдал, кто нет
 /nondrink — отметить себя непьющим (ставка вдвое меньше)
 /nondrink @user — отметить другого (админ)
@@ -1533,11 +1665,16 @@ def money_text(d: dict) -> str:
                  f"Человек: {m['people']}",
                  "",
                  f"🍖 Стол и бытовуха: {r['food']} ₽ — на всех {m['people']}",
-                 f"🍷 Алкоголь: {r['booze']} ₽ — только на пьющих {r['drinkers']}",
+                 f"🍷 Алкоголь: {r['booze']} ₽ ({r.get('pct', 50)}% бюджета) — "
+                 f"только на пьющих {r['drinkers']}",
                  "",
                  f"👉 Пьющие ({r['drinkers']}): {r['per_drink']} ₽",
                  f"👉 Не пьют ({r['nondrinkers']}): {r['per_nodrink']} ₽",
-                 f"   экономия {r['saved']} ₽", ""]
+                 f"   экономия {r['saved']} ₽"]
+        add = r["per_drink"] - (m["per"] or 0)
+        if add > 0:
+            lines.append(f"   (пьющим +{add} ₽ к равной ставке {m['per']} ₽)")
+        lines.append("")
     else:
         lines = ["💰 СКИДЫВАЕМСЯ", "",
                  f"Всего нужно: {m['total']} ₽",
@@ -1574,6 +1711,7 @@ async def cmd_money(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             "total": nums[0],
             "people": nums[1],
             "deadline": nums[2] if len(nums) >= 3 else "",
+            "booze_pct": nums[3].replace("%", "") if len(nums) >= 4 else 50,
             "chat_id": update.effective_chat.id,
         }
         ok, err = apply_action(d, update.effective_user.id, "money", payload)

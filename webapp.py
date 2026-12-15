@@ -682,7 +682,9 @@ function viewMoney(){
          '<div class="tile"><div class="k">Твоя ставка</div><div class="v">' + m.my_sum + ' ₽</div></div>' +
          '</div>' +
          (m.split ? '<div class="mini">Стол ' + m.food + ' ₽ — на всех · алкоголь ' + m.booze +
-                    ' ₽ — на ' + m.drinkers + ' чел.</div>' : '') +
+                    ' ₽ (' + m.booze_pct + '%) — на ' + m.drinkers + ' чел.' +
+                    (m.per_drink > m.per ? '<br>Пьющим +' + (m.per_drink - m.per) +
+                     ' ₽ к равной ставке ' + m.per + ' ₽' : '') + '</div>' : '') +
          (m.deadline_note ? '<div class="mini">' + esc(m.deadline_note) + '</div>' : '') +
          '</div>';
 
@@ -705,8 +707,9 @@ function viewMoney(){
     h += '<button class="btn" data-act="paid">' + (m.i_paid ? "↩️ Снять отметку" : "✅ Я скинул · " + m.my_sum + " ₽") + '</button>';
 
     h += '<div class="card" style="margin-top:14px"><h2>Кто не пьёт</h2>' +
-         '<div class="mini" style="margin-top:0">Бюджет делим пополам: стол — на всех, алкоголь — только на пьющих. ' +
-         'Отметил себя — ставка сразу стала вдвое меньше.</div>' +
+         '<div class="mini" style="margin-top:0">Стол и бытовуха — на всех поровну, алкоголь — только на пьющих. ' +
+         'Отметил себя — ставка сразу пересчиталась. Долю алкоголя (' + m.booze_pct +
+         '% бюджета) меняет админ в форме ниже.</div>' +
          mrow({id: S.me.id, name: S.me.name, photo: m.my_photo,
                sum: m.my_sum, nondrink: m.i_nondrink}, true);
     if (S.me.admin) {
@@ -728,6 +731,7 @@ function viewMoney(){
          '<input id="m-total" type="number" inputmode="numeric" placeholder="Всего, ₽" value="' + (m.total||"") + '">' +
          '<input id="m-people" type="number" inputmode="numeric" placeholder="Человек" value="' + (m.people||"") + '">' +
          '<input id="m-date" type="text" inputmode="numeric" placeholder="До какого числа, напр. 25.12" value="' + esc(m.deadline||"") + '">' +
+         '<input id="m-booze" type="number" inputmode="numeric" placeholder="На алкоголь, % (обычно 50)" value="' + (m.booze_pct||50) + '">' +
          '<button class="btn small" id="m-save">Пересчитать</button>' +
          '<div class="admin-note">При пересчёте отметки об оплате сбросятся. Отметки «не пьёт» сохранятся.</div></div>';
   }
@@ -877,7 +881,8 @@ function bind(){
     act("money", {
       total: document.getElementById("m-total").value,
       people: document.getElementById("m-people").value,
-      deadline: document.getElementById("m-date").value
+      deadline: document.getElementById("m-date").value,
+      booze_pct: document.getElementById("m-booze").value
     });
   };
 
