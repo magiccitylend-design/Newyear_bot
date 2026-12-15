@@ -250,6 +250,8 @@ button.btn.inline{
   flex:0 0 auto;box-shadow:none;
 }
 button.btn.tight{min-width:0;padding:8px 10px;font-size:12.5px;white-space:nowrap}
+.rowacts{display:flex;gap:6px;flex-wrap:wrap;margin-top:7px}
+.rowacts button.btn{flex:0 0 auto;margin:0}
 .ava{
   width:34px;height:34px;border-radius:50%;flex:0 0 auto;position:relative;
   display:flex;align-items:center;justify-content:center;overflow:hidden;
@@ -641,6 +643,38 @@ function prow(mark, x){
          ps(x) + '</div>';
 }
 
+/* Строка оплаты. kind: paid | unpaid | liar — от него зависят кнопки админа.
+   Статус задаёт только админ, а человек видит, куда его записали. */
+function moneyRow(mark, x, kind){
+  var admin = !!(S && S.me && S.me.admin);
+  var id = (x && x.id) ? x.id : 0;
+  var pills = "";
+  if (kind === "liar") pills += '<span class="pill bad">наебал</span>';
+  if (admin && x && x.self) pills += '<span class="pill ok">сам отметил</span>';
+  var sub = (x && x.nd) ? '<div class="sub">не пьёт — платит только за стол</div>' : "";
+
+  var acts = "";
+  if (admin && id) {
+    var paidBtn = '<button class="btn inline tight" data-act="paid_set" data-uid="' + id +
+                  '" data-state="paid">✅ Скинул</button>';
+    var liarBtn = '<button class="btn inline tight" data-act="paid_set" data-uid="' + id +
+                  '" data-state="liar" data-name="' + esc(pn(x)) + '">🤥 Не скинул</button>';
+    var backBtn = '<button class="btn inline tight" data-act="paid_set" data-uid="' + id +
+                  '" data-state="no">↩️ В должники</button>';
+    acts = '<div class="rowacts">';
+    if (kind === "unpaid")  acts += paidBtn + liarBtn;
+    if (kind === "paid")    acts += liarBtn +
+      '<button class="btn inline tight" data-act="paid_set" data-uid="' + id +
+      '" data-state="no">↩️ Снять</button>';
+    if (kind === "liar")    acts += paidBtn + backBtn;
+    acts += '</div>';
+  }
+
+  return '<div class="row">' + av(x) +
+         '<div class="grow"><div class="name">' + mark + ' ' + esc(pn(x)) + pills + '</div>' +
+         sub + acts + '</div>' + ps(x) + '</div>';
+}
+
 function ndbtn(id, nd){
   return '<button class="btn inline tight' + (nd ? ' ghost' : '') +
          '" data-act="nondrink" data-uid="' + id + '">' +
@@ -652,9 +686,9 @@ function mrow(mb, isMe){
   var pill = mb.nondrink ? '<span class="pill bad">не пьёт</span>'
                          : '<span class="pill ok">пьёт</span>';
   var kick = (!isMe && S && S.me && S.me.admin)
-    ? '<button class="xg" style="margin-left:6px;opacity:.7" data-act="member_remove"' +
+    ? '<button class="xg" style="margin-left:6px;opacity:.7" data-act="member_hide"' +
       ' data-uid="' + mb.id + '" data-name="' + esc(mb.name) +
-      '" title="Убрать из списка">×</button>'
+      '" title="Скрыть из списка">×</button>'
     : '';
   return '<div class="row">' + av(mb) +
          '<div class="grow"><div class="name">' + esc(mb.name) +
@@ -695,7 +729,7 @@ function viewMoney(){
 
     h += '<div class="card"><h2>Кто сдал</h2>';
     if (m.paid.length) {
-      for (var i=0;i<m.paid.length;i++) h += prow("✅", m.paid[i]);
+      for (var i=0;i<m.paid.length;i++) h += moneyRow("✅", m.paid[i], "paid");
     } else {
       h += '<div class="mini" style="margin:0">Пока никто</div>';
     }
@@ -703,13 +737,29 @@ function viewMoney(){
 
     if (m.unpaid.length) {
       h += '<div class="card"><h2>Ещё не сдали (' + m.unpaid.length + ')</h2>';
-      for (var j=0;j<m.unpaid.length;j++) h += prow("❌", m.unpaid[j]);
+      for (var j=0;j<m.unpaid.length;j++) h += moneyRow("❌", m.unpaid[j], "unpaid");
       h += '</div>';
     } else {
       h += '<div class="card"><h2>Ещё не сдали</h2><div class="mini" style="margin:0">Все сдали 🎉</div></div>';
     }
 
-    h += '<button class="btn" data-act="paid">' + (m.i_paid ? "↩️ Снять отметку" : "✅ Я скинул · " + m.my_sum + " ₽") + '</button>';
+    if (m.liars.length) {
+      h += '<div class="card"><h2>🤥 Пиздоболы (' + m.liars.length + ')</h2>' +
+           '<div class="mini" style="margin-top:0">Сказали, что скинули, а денег нет. ' +
+           'Вернуть в сдавшие может админ — когда деньги дойдут.</div>';
+      for (var l=0;l<m.liars.length;l++) h += moneyRow("🤥", m.liars[l], "liar");
+      h += '</div>';
+    }
+
+    if (m.i_liar) {
+      h += '<div class="card" style="margin-top:14px"><h2>🤥 Тебя записали в пиздоболы</h2>' +
+           '<div class="mini" style="margin-top:0">Админ отметил, что ты сказал «скинул», ' +
+           'а деньги не пришли. Если это ошибка — напиши ему: вернуть в сдавшие может только он.</div></div>';
+    } else {
+      h += '<button class="btn" data-act="paid">' + (m.i_paid
+        ? "↩️ Снять отметку"
+        : "✅ Я скинул · " + m.my_sum + " ₽") + '</button>';
+    }
 
     h += '<div class="card" style="margin-top:14px"><h2>Кто не пьёт</h2>' +
          '<div class="mini" style="margin-top:0">Стол и бытовуха — на всех поровну, алкоголь — только на пьющих. ' +
@@ -727,6 +777,23 @@ function viewMoney(){
       } else {
         h += '<div class="mini">Кроме тебя в панель пока никто не заходил — отмечать некого.</div>';
       }
+    }
+    h += '</div>';
+  }
+
+  if (S.me.admin && S.hidden && S.hidden.length) {
+    h += '<div class="card" style="margin-top:14px"><h2>🙈 Скрытые (' + S.hidden.length + ')</h2>' +
+         '<div class="mini" style="margin-top:0">Видны только тебе. Данные целы — ' +
+         'оплата, роли и голоса. Это не удаление.</div>';
+    for (var hi=0; hi<S.hidden.length; hi++) {
+      var hb = S.hidden[hi];
+      var hp = [];
+      if (hb.paid) hp.push('<span class="pill ok">сдал</span>');
+      if (hb.nondrink) hp.push('<span class="pill bad">не пьёт</span>');
+      h += '<div class="row">' + av(hb) +
+           '<div class="grow"><div class="name">' + esc(hb.name) + hp.join('') + '</div></div>' +
+           '<button class="btn inline tight" data-act="member_unhide" data-uid="' + hb.id +
+             '" data-name="' + esc(hb.name) + '">↩️ Вернуть</button></div>';
     }
     h += '</div>';
   }
@@ -935,6 +1002,23 @@ document.getElementById("view").addEventListener("click", function(e){
     act("pref", {cat_id: +el.getAttribute("data-cat"), idx: +el.getAttribute("data-idx")});
   } else if (a === "paid") {
     act("paid", {});
+  } else if (a === "paid_set") {
+    var puid = +el.getAttribute("data-uid");
+    var pstate = el.getAttribute("data-state");
+    if (pstate === "liar") {
+      var pnm = el.getAttribute("data-name") || "этого человека";
+      var doLiar = function(){ act("paid_set", {user_id: puid, state: "liar"}); };
+      if (tg && tg.showConfirm) {
+        tg.showConfirm("Записать " + pnm + " в пиздоболы? Он сказал, что скинул, " +
+                       "а денег нет. Этот список видят все.", function(ok){
+          if (ok) doLiar();
+        });
+      } else if (confirm("Записать " + pnm + " в пиздоболы?")) {
+        doLiar();
+      }
+    } else {
+      act("paid_set", {user_id: puid, state: pstate});
+    }
   } else if (a === "nondrink") {
     act("nondrink", {user_id: +el.getAttribute("data-uid")});
   } else if (a === "shop") {
@@ -968,20 +1052,22 @@ document.getElementById("view").addEventListener("click", function(e){
     } else if (confirm("Удалить позицию?")) {
       act("shop_remove", {id: rid});
     }
-  } else if (a === "member_remove") {
+  } else if (a === "member_hide") {
     var mid = +el.getAttribute("data-uid");
     var mnm = el.getAttribute("data-name") || "этого человека";
-    var doKick = function(){
-      act("member_remove", {user_id: mid});
+    var doHide = function(){
+      act("member_hide", {user_id: mid});
     };
     if (tg && tg.showConfirm) {
-      tg.showConfirm("Убрать " + mnm + " из списка? Вместе с ним снимутся " +
-                     "отметки об оплате, «не пьёт» и роли.", function(ok){
-        if (ok) doKick();
+      tg.showConfirm("Скрыть " + mnm + " из общего списка? Данные сохранятся — " +
+                     "вернуть можно в разделе «Скрытые».", function(ok){
+        if (ok) doHide();
       });
-    } else if (confirm("Убрать " + mnm + " из списка?")) {
-      doKick();
+    } else if (confirm("Скрыть " + mnm + " из списка?")) {
+      doHide();
     }
+  } else if (a === "member_unhide") {
+    act("member_unhide", {user_id: +el.getAttribute("data-uid")});
   } else if (a === "finalize") {
     act(S && S.finalized ? "unfinalize" : "finalize", {});
   }

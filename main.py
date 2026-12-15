@@ -91,6 +91,8 @@ def default_state() -> dict:
             "remind_time": "",
             "split": False,      # честный делёж: алкоголь только с пьющих
             "nondrink": [],      # кто не пьёт
+            "claimed": [],       # сами нажали «я скинул»
+            "liars": [],         # сказали, что скинули, а денег нет
         },
     }
 
@@ -317,12 +319,67 @@ def is_active(d: dict, uid) -> bool:
     return bool(entry.get("active", True))
 
 
+def is_hidden(d: dict, uid) -> bool:
+    """Человек скрыт из общих списков, но данные его целы."""
+    entry = d["members"].get(str(uid))
+    return bool(isinstance(entry, dict) and entry.get("hidden"))
+
+
+def shown_in_lists(entry) -> bool:
+    """
+    Показывать ли запись в общих списках.
+
+    Гость (запустил бота и ничего не выбрал) и скрытый человек в списках
+    не появляются, но из базы не пропадают — админ видит их отдельно.
+    """
+    if not isinstance(entry, dict):
+        return True
+    return bool(entry.get("active", True)) and not entry.get("hidden")
+
+
+def hide_member(d: dict, uid) -> bool:
+    """Скрыть человека из общих списков, ничего не стирая."""
+    entry = d["members"].get(str(uid))
+    if not isinstance(entry, dict):
+        return False
+    if entry.get("hidden"):
+        return False
+    entry["hidden"] = True
+    return True
+
+
+def unhide_member(d: dict, uid) -> bool:
+    """Вернуть скрытого человека в общий список."""
+    entry = d["members"].get(str(uid))
+    if not isinstance(entry, dict) or not entry.get("hidden"):
+        return False
+    entry.pop("hidden", None)
+    entry["active"] = True        # если он был ещё и гостем — теперь участник
+    return True
+
+
+def hidden_ids(d: dict) -> list:
+    """Кого админ скрыл из общих списков."""
+    out = []
+    for key, info in d["members"].items():
+        if not isinstance(info, dict) or not info.get("hidden"):
+            continue
+        try:
+            out.append(int(key))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
 def ghost_ids(d: dict) -> list:
     """Кто лежит в базе, но ничего не выбирал: запустил бота и ушёл."""
     out = []
     for key, info in d["members"].items():
-        if isinstance(info, dict) and info.get("active", True):
-            continue
+        if isinstance(info, dict):
+            if info.get("hidden"):
+                continue          # скрытый — он в /hidden, не в гостях
+            if info.get("active", True):
+                continue
         try:
             out.append(int(key))
         except (TypeError, ValueError):
@@ -416,18 +473,67 @@ def paid_ids(d: dict) -> list:
     return out
 
 
+def paid_shown(d: dict) -> list:
+    """
+    Кто сдал — только те, кто есть в общих списках.
+
+    Скрытый тоже мог сдать, но в общем списке его нет: админ видит его
+    статус в разделе «Скрытые», а общая картина остаётся без него.
+    """
+    liars = liar_ids(d)
+    out = []
+    for u in paid_ids(d):
+        if u in liars:
+            continue
+        info = d["members"].get(str(u))
+        if info is None or shown_in_lists(info):
+            out.append(u)
+    return out
+
+
+def _id_list(raw) -> list:
+    """Список ID из JSON: без дублей, без мусора."""
+    out = []
+    for u in raw or []:
+        ui = _int_or_none(u)
+        if ui is not None and ui not in out:
+            out.append(ui)
+    return out
+
+
+def claimed_ids(d: dict) -> list:
+    """Кто сам нажал «я скинул» — в отличие от отметки админа."""
+    return _id_list(d["money"].get("claimed"))
+
+
+def liar_ids(d: dict) -> list:
+    """Кого поймали: сказал «скинул», а денег не было."""
+    return _id_list(d["money"].get("liars"))
+
+
+def liar_shown(d: dict) -> list:
+    """Пиздоболы для общего списка — скрытых и гостей сюда не тащим."""
+    out = []
+    for u in liar_ids(d):
+        info = d["members"].get(str(u))
+        if info is None or shown_in_lists(info):
+            out.append(u)
+    return out
+
+
 def unpaid_ids(d: dict) -> list:
     paid = paid_ids(d)
+    liars = liar_ids(d)
     out = []
     for key, info in d["members"].items():
-        if isinstance(info, dict) and info.get("active", True) is False:
-            continue                      # просто запустил бота — не должник
+        if not shown_in_lists(info):
+            continue                      # гость или скрытый — не должник
         try:
             ui = int(key)
         except ValueError:
             continue
-        if ui not in paid:
-            out.append(ui)
+        if ui not in paid and ui not in liars:
+            out.append(ui)                # у пиздоболов своя категория
     return out
 
 
@@ -639,8 +745,8 @@ async def handle_avatar(request: web.Request) -> web.Response:
 def members_list(d: dict, nd_ids: list) -> list:
     out = []
     for key, info in d["members"].items():
-        if isinstance(info, dict) and info.get("active", True) is False:
-            continue                      # гость — не показываем в списке
+        if not shown_in_lists(info):
+            continue                      # гость или скрытый — не в списке
         try:
             ui = int(key)
         except ValueError:
@@ -860,10 +966,18 @@ def build_state(d: dict, uid: int) -> dict:
         })
 
     m = d["money"]
-    paid = paid_ids(d)
+    paid = paid_shown(d)
     unpaid = unpaid_ids(d)
+    liars = liar_shown(d)
+    claimed = claimed_ids(d)
     rates = money_rates(m)
     nd_ids = non_drink_ids(m)
+
+    def payer(u):
+        """Строка «кто сдал / не сдал / наебал» — сумма, фото, своя заявка."""
+        return {"id": u, "name": label(d, u), "sum": amount_for(m, u),
+                "photo": photo_of(d, u), "nd": u in nd_ids,
+                "self": u in claimed}
 
     return {
         "me": {"id": uid, "name": label(d, uid), "admin": is_admin(uid)},
@@ -879,11 +993,11 @@ def build_state(d: dict, uid: int) -> dict:
             "per": m["per"],
             "deadline": m["deadline"],
             "deadline_note": days_left(m["deadline"]),
-            "paid": [{"name": label(d, u), "sum": amount_for(m, u),
-                      "photo": photo_of(d, u), "nd": u in nd_ids} for u in paid],
-            "unpaid": [{"name": label(d, u), "sum": amount_for(m, u),
-                        "photo": photo_of(d, u), "nd": u in nd_ids} for u in unpaid],
-            "i_paid": uid in paid,
+            "paid": [payer(u) for u in paid],
+            "unpaid": [payer(u) for u in unpaid],
+            "liars": [payer(u) for u in liars],
+            "i_paid": uid in paid_ids(d),
+            "i_liar": uid in liar_ids(d),
             "remind_time": m.get("remind_time", ""),
             "split": bool(rates["on"]),
             "booze_pct": int(m.get("booze_pct", 50)),
@@ -901,8 +1015,12 @@ def build_state(d: dict, uid: int) -> dict:
                             for mb in members_list(d, nd_ids)],
         },
         "members_count": sum(1 for v in d["members"].values()
-                             if not isinstance(v, dict) or v.get("active", True)),
+                             if shown_in_lists(v)),
         "ghosts": len(ghost_ids(d)),
+        # список скрытых — только админу, остальным он не нужен
+        "hidden": ([{"id": u, "name": label(d, u), "photo": photo_of(d, u),
+                     "paid": u in paid_ids(d), "nondrink": u in nd_ids}
+                    for u in sorted(hidden_ids(d))] if is_admin(uid) else []),
         "unmatched": d.get("config", {}).get("unmatched", []),
         "recipes": sorted((d.get("recipes") or {}).keys()),
         "shop_hidden": len(d.get("config", {}).get("shop_hidden") or []),
@@ -1018,12 +1136,80 @@ def _apply_action(d: dict, uid: int, action: str, p: dict):
         m = d["money"]
         if not m["total"]:
             return False, "Сначала задайте сумму"
+        if int(uid) in liar_ids(d):
+            return False, ("Тебя отметили как «сказал, что скинул, а денег нет» — "
+                           "вернуть в сдавшие может только админ.")
         paid = paid_ids(d)
+        claimed = claimed_ids(d)
         if uid in paid:
-            paid.remove(uid)
+            paid.remove(uid)              # передумал — снимаем и заявку
+            if uid in claimed:
+                claimed.remove(uid)
         else:
             paid.append(uid)
+            claimed.append(uid)           # «я скинул» — заявка, а не подтверждение
         m["paid"] = paid
+        m["claimed"] = claimed
+        return True, None
+
+    if action == "paid_set":
+        if not is_admin(uid):
+            return False, "Отмечать оплату может только админ"
+        target = _int_or_none(p.get("user_id"))
+        if target is None:
+            return False, "Не понял, о ком речь"
+        if str(target) not in d["members"]:
+            return False, "Такого нет в списке"
+        state = str(p.get("state") or "").strip()
+        if state not in ("paid", "no", "liar"):
+            return False, "Не понял, что отметить"
+
+        m = d["money"]
+        paid = [u for u in paid_ids(d) if u != target]
+        liars = [u for u in liar_ids(d) if u != target]
+        claimed = claimed_ids(d)
+
+        # раз админ отметил деньги — человек точно в деле, даже если
+        # до этого только заглядывал в бота
+        mark_active(d, target)
+
+        if state == "paid":
+            paid.append(target)           # деньги дошли — снимаем любые сомнения
+        elif state == "liar":
+            liars.append(target)          # своя заявка больше не считается
+            if target in claimed:
+                claimed.remove(target)
+        else:
+            if target in claimed:         # админ сказал «не сдал» — заявка не в счёт
+                claimed.remove(target)
+
+        m["paid"] = paid
+        m["liars"] = liars
+        m["claimed"] = claimed
+        return True, None
+
+    if action == "member_hide":
+        if not is_admin(uid):
+            return False, "Скрывать из списка может только админ"
+        target = _int_or_none(p.get("user_id"))
+        if target is None:
+            return False, "Не понял, кого скрывать"
+        if target == int(uid):
+            return False, "Себя скрыть нельзя"
+        if str(target) not in d["members"]:
+            return False, "Такого нет в списке"
+        if not hide_member(d, target):
+            return False, "Он уже скрыт"
+        return True, None
+
+    if action == "member_unhide":
+        if not is_admin(uid):
+            return False, "Возвращать в список может только админ"
+        target = _int_or_none(p.get("user_id"))
+        if target is None:
+            return False, "Не понял, кого возвращать"
+        if not unhide_member(d, target):
+            return False, "Он не скрыт"
         return True, None
 
     if action == "member_remove":
@@ -1066,6 +1252,8 @@ def _apply_action(d: dict, uid: int, action: str, p: dict):
             "per": -(-total // people),
             "deadline": deadline,
             "paid": [],
+            "claimed": [],
+            "liars": [],
             "chat_id": p.get("chat_id") or d["money"].get("chat_id"),
             "remind_time": d["money"].get("remind_time", ""),
         })
@@ -1344,6 +1532,9 @@ HELP = """🎄 ЧТО УМЕЕТ БОТ
 /money 5000 8 25.12 — всего, человек, срок (админ)
 /money 48000 16 31.12 30 — 4-е число: сколько % бюджета на алкоголь
 /money — кто сдал, кто нет
+/paid @имя — отметить, что скинул (админ)
+/liar @имя — сказал «скинул», а денег нет (админ)
+/unpaid @имя — снять отметку об оплате (админ)
 /nondrink — отметить себя непьющим (ставка вдвое меньше)
 /nondrink @user — отметить другого (админ)
 (делёж включается сам, как только есть отметка)
@@ -1367,7 +1558,10 @@ HELP = """🎄 ЧТО УМЕЕТ БОТ
 (в одну роль могут записаться несколько человек)
 
 👥 СПИСОК УЧАСТНИКОВ
-/kick @имя — убрать человека из списка (админ)
+/hide @имя — скрыть из списка, данные сохранятся (админ)
+/hidden — скрытые, вернуть одним нажатием (админ)
+/unhide @имя — вернуть обратно (админ)
+/kick @имя — удалить совсем, уже не вернуть (админ)
 /ghosts — кто только запускал бота (админ)
 
 🗑 /reset да — сбросить ВСЁ"""
@@ -1773,7 +1967,7 @@ def money_text(d: dict) -> str:
                 "Калькулятор: /calc 5000/8")
 
     r = money_rates(m)
-    paid = paid_ids(d)
+    paid = paid_shown(d)
     unpaid = unpaid_ids(d)
     if paid:
         line_paid = f"✅ Сдали ({len(paid)}): {who_string(d, paid)}"
@@ -1813,6 +2007,10 @@ def money_text(d: dict) -> str:
         lines.append("🚫 Не пьют: пока никто — /nondrink, чтобы отметить себя")
     lines.append("")
 
+    liars = liar_shown(d)
+    if liars:
+        lines.append(f"🤥 Сказали, что скинули, а денег нет ({len(liars)}): "
+                     f"{who_string(d, liars)}")
     lines += [line_paid, line_unpaid]
 
     dl = days_left(m["deadline"])
@@ -1971,8 +2169,9 @@ async def cmd_remind(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         return
 
     unpaid = unpaid_ids(d)
+    liars = liar_shown(d)
     save(d)
-    if not unpaid:
+    if not unpaid and not liars:
         await update.message.reply_text("Все сдали! 🎉")
         return
 
@@ -1980,9 +2179,12 @@ async def cmd_remind(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     where = (f"Скинуться: пьющие {r['per_drink']} ₽, не пьющие {r['per_nodrink']} ₽."
              if r["on"] else f"Скинуться по {m['per']} ₽.")
     body = "\n".join(f"  • {label(d, u)} — {amount_for(m, u)} ₽" for u in unpaid)
+    tail = ""
+    if liars:
+        tail = ("\n\n🤥 Сказали, что скинули, а денег нет: " + who_string(d, liars))
     await update.message.reply_text(
         f"🔔 НАПОМИНАНИЕ\n\n{where}\n{days_left(m['deadline'])}\n\n"
-        f"Ещё не сдали ({len(unpaid)}):\n{body}\n\nОтметить оплату: /money")
+        f"Ещё не сдали ({len(unpaid)}):\n{body}{tail}\n\nОтметить оплату: /money")
 
 
 async def cmd_auto(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -2028,13 +2230,15 @@ async def daily_reminder(context: ContextTypes.DEFAULT_TYPE):
     if not chat_id or not m["total"]:
         return
     unpaid = unpaid_ids(d)
-    if not unpaid:
+    liars = liar_shown(d)
+    if not unpaid and not liars:
         return
+    tail = f"\n🤥 Сказали, что скинули: {who_string(d, liars)}" if liars else ""
     try:
         await context.bot.send_message(
             chat_id,
             f"🔔 Напоминание: скинуться по {m['per']} ₽\n{days_left(m['deadline'])}\n\n"
-            f"Не сдали ({len(unpaid)}): {who_string(d, unpaid)}\n\nОтметить: /money")
+            f"Не сдали ({len(unpaid)}): {who_string(d, unpaid)}{tail}\n\nОтметить: /money")
     except Exception as e:
         logger.warning("Напоминание не ушло: %s", e)
 
@@ -2457,10 +2661,11 @@ async def cmd_kick(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if target is None:
         save(d)
         await update.message.reply_text(
-            "Кого убрать?\n\n"
+            "Кого удалить совсем?\n\n"
             "/kick @имя — по нику\n"
             "/kick 123456789 — по ID\n"
             "Или ответь на сообщение человека и напиши /kick\n\n"
+            "🗑 Удаляет безвозвратно. Если нужно просто убрать из списка — /hide\n"
             "Кто просто заходил: /ghosts")
         return
 
@@ -2478,9 +2683,233 @@ async def cmd_kick(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     save(d)
     left = len(members_list(d, non_drink_ids(d["money"])))
     await update.message.reply_text(
-        f"🗑 «{was}» убран из списка.\n"
-        f"Вместе с ним сняты отметки об оплате, «не пьёт», выбор в разделах и роли.\n\n"
+        f"🗑 «{was}» удалён совсем.\n"
+        f"Вместе с ним сняты отметки об оплате, «не пьёт», выбор в разделах и роли.\n"
+        f"Вернуть его уже не получится.\n\n"
         f"В списке осталось: {left}")
+
+
+def _resolve_target(d: dict, update, ctx):
+    """
+    Кого имеет в виду админ: ответ на сообщение, ID или @ник.
+
+    Ответ на сообщение — самый надёжный способ: там user_id настоящий,
+    даже если человек ни разу не открывал панель.
+    """
+    reply = getattr(update.message, "reply_to_message", None)
+    if reply is not None and getattr(reply, "from_user", None):
+        return reply.from_user.id
+
+    arg = " ".join(ctx.args).strip()
+    if not arg:
+        return None
+    return _int_or_none(arg) or find_member(d, arg)
+
+
+async def cmd_hide(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Скрыть человека из общих списков (только админ). Данные остаются."""
+    d = load()
+    me = update.effective_user.id
+    remember(d, update.effective_user, join=True)
+
+    if not is_admin(me):
+        save(d)
+        await update.message.reply_text("Скрывать из списка может только админ.")
+        return
+
+    target = _resolve_target(d, update, ctx)
+    if target is None:
+        save(d)
+        await update.message.reply_text(
+            "Кого скрыть?\n\n"
+            "/hide @имя — по нику\n"
+            "/hide 123456789 — по ID\n"
+            "Или ответь на сообщение человека и напиши /hide\n\n"
+            "Скрытые видны только тебе: /hidden")
+        return
+
+    if int(target) == int(me):
+        save(d)
+        await update.message.reply_text("Себя скрыть нельзя.")
+        return
+
+    was = label(d, target)
+    if str(target) not in d["members"]:
+        save(d)
+        await update.message.reply_text(f"«{was}» и так нет в списке.")
+        return
+
+    if not hide_member(d, target):
+        save(d)
+        await update.message.reply_text(f"«{was}» уже скрыт. Посмотреть: /hidden")
+        return
+
+    save(d)
+    visible = len(members_list(d, non_drink_ids(d["money"])))
+    await update.message.reply_text(
+        f"🙈 «{was}» скрыт из общих списков.\n"
+        f"Данные на месте: оплата, «не пьёт», роли и голоса сохранены.\n\n"
+        f"В общем списке: {visible}\n"
+        f"Вернуть: /hidden")
+
+
+async def cmd_hidden(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Список скрытых — видит только админ."""
+    d = load()
+    me = update.effective_user.id
+    remember(d, update.effective_user, join=True)
+    save(d)
+
+    if not is_admin(me):
+        await update.message.reply_text("Список скрытых видит только админ.")
+        return
+
+    hid = sorted(hidden_ids(d))
+    if not hid:
+        await update.message.reply_text(
+            "🙈 Скрытых нет.\n\n"
+            "Скрыть человека: /hide @имя или крестик в панели.")
+        return
+
+    paid = paid_ids(d)
+    lines = []
+    for u in hid[:40]:
+        marks = []
+        if u in paid:
+            marks.append("✅ сдал")
+        if u in non_drink_ids(d["money"]):
+            marks.append("не пьёт")
+        lines.append(f"· {label(d, u)}" + (f" — {', '.join(marks)}" if marks else ""))
+
+    text = (f"🙈 Скрытые из общего списка ({len(hid)}):\n" +
+            "\n".join(lines) +
+            ("\nи ещё " + str(len(hid) - 40) if len(hid) > 40 else "") +
+            "\n\nДанные у них целы. Нажми, чтобы вернуть:")
+
+    rows = [[InlineKeyboardButton(f"↩️ Вернуть: {label(d, u)}",
+                                  callback_data=f"unhide_{u}")] for u in hid[:25]]
+    if len(hid) > 25:
+        text += "\n\n(кнопки для первых 25 — остальных верни через /unhide ID)"
+    await update.message.reply_text(text, reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def cb_unhide(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    d = load()
+    if not is_admin(q.from_user.id):
+        await q.answer("Только админ", show_alert=True)
+        return
+
+    target = _int_or_none(q.data.split("_", 1)[1])
+    was = label(d, target)
+    if not unhide_member(d, target):
+        await q.answer("Он уже не скрыт", show_alert=True)
+        return
+    save(d)
+    await q.answer(f"{was} снова в списке")
+    await q.edit_message_text(
+        f"↩️ «{was}» вернулся в общий список.\n\n"
+        f"В списке: {len(members_list(d, non_drink_ids(d['money'])))}")
+
+
+async def cmd_unhide(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Вернуть скрытого человека в общий список."""
+    d = load()
+    me = update.effective_user.id
+    remember(d, update.effective_user, join=True)
+    save(d)
+
+    if not is_admin(me):
+        await update.message.reply_text("Возвращать в список может только админ.")
+        return
+
+    target = _resolve_target(d, update, ctx)
+    if target is None:
+        save(d)
+        await update.message.reply_text(
+            "Кого вернуть? /unhide @имя, /unhide ID или ответом на сообщение.\n"
+            "Список скрытых: /hidden")
+        return
+
+    was = label(d, target)
+    if not unhide_member(d, target):
+        await update.message.reply_text(f"«{was}» не скрыт.")
+        return
+    save(d)
+    await update.message.reply_text(
+        f"↩️ «{was}» вернулся в общий список.\n\n"
+        f"В списке: {len(members_list(d, non_drink_ids(d['money'])))}")
+
+
+async def _mark_paid(update: Update, ctx, state: str):
+    """
+    Отметка оплаты админом: сдал / не сдал / сказал-что-сдал-а-нет.
+
+    Одна логика на три команды, чтобы тексты не разъезжались.
+    """
+    d = load()
+    me = update.effective_user.id
+    remember(d, update.effective_user, join=True)
+
+    if not is_admin(me):
+        save(d)
+        await update.message.reply_text("Отмечать оплату может только админ.")
+        return
+
+    if not d["money"]["total"]:
+        save(d)
+        await update.message.reply_text("Сначала задай сумму: /money 5000 8 25.12")
+        return
+
+    target = _resolve_target(d, update, ctx)
+    if target is None:
+        save(d)
+        ask = {"paid": "Кого отметить сдавшим?",
+               "no": "С кого снять отметку об оплате?",
+               "liar": "Кого записать в пиздоболы?"}.get(state, "Кого отметить?")
+        how = {"paid": "/paid @имя или /paid 123456789\n"
+                        "Или ответь на сообщение человека и напиши /paid",
+               "no": "/unpaid @имя или /unpaid 123456789\n"
+                     "Или ответь на сообщение человека и напиши /unpaid",
+               "liar": "/liar @имя или /liar 123456789\n"
+                       "Или ответь на сообщение человека и напиши /liar"}.get(state, "")
+        await update.message.reply_text(
+            f"{ask}\n\n{how}\n\nКто есть в списке: /money")
+        return
+
+    ok, err = apply_action(d, me, "paid_set", {"user_id": target, "state": state})
+    save(d)
+    if not ok:
+        await update.message.reply_text(err)
+        return
+
+    who = label(d, target)
+    amount = amount_for(d["money"], target)
+    if state == "paid":
+        text = f"✅ «{who}» — в списке сдавших ({amount} ₽)."
+    elif state == "liar":
+        text = (f"🤥 «{who}» — в пиздоболах.\n"
+                f"Сказал, что скинул {amount} ₽, а денег нет.\n"
+                f"Когда скинет: /paid {who}")
+    else:
+        text = f"↩️ «{who}» — снова в должниках ({amount} ₽)."
+
+    await update.message.reply_text(f"{text}\n\nЕщё не сдали: {len(unpaid_ids(d))}")
+
+
+async def cmd_paid(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Отметить, что человек скинул (только админ)."""
+    await _mark_paid(update, ctx, "paid")
+
+
+async def cmd_unpaid(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Снять отметку об оплате (только админ)."""
+    await _mark_paid(update, ctx, "no")
+
+
+async def cmd_liar(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Отметить «сказал, что скинул, а денег нет» (только админ)."""
+    await _mark_paid(update, ctx, "liar")
 
 
 async def cmd_ghosts(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -2609,6 +3038,12 @@ def register_handlers(app: Application) -> None:
         ("recipe", cmd_recipe),
         ("restore", cmd_restore),
         ("roles", cmd_roles),
+        ("paid", cmd_paid),
+        ("unpaid", cmd_unpaid),
+        ("liar", cmd_liar),
+        ("hide", cmd_hide),
+        ("unhide", cmd_unhide),
+        ("hidden", cmd_hidden),
         ("kick", cmd_kick),
         ("ghosts", cmd_ghosts),
         ("reset", cmd_reset),
@@ -2625,6 +3060,7 @@ def register_handlers(app: Application) -> None:
     app.add_handler(CallbackQueryHandler(cb_role_leave, pattern=r"^role_leave:\d+$"))
     app.add_handler(CallbackQueryHandler(cb_paid, pattern=r"^paid_toggle$"))
     app.add_handler(CallbackQueryHandler(cb_ghost_clear, pattern=r"^ghost_clear$"))
+    app.add_handler(CallbackQueryHandler(cb_unhide, pattern=r"^unhide_\d+$"))
     app.add_error_handler(on_error)
 
 
